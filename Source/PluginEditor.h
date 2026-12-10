@@ -2104,6 +2104,9 @@ private:
     LeftClickOnlyTextButton addLocalChannelButton{ "+" };
     LeftClickOnlyTextButton removeLocalChannelButton{ "-" };
     TranslateMenuTextButton autoTuneButton{ "AT" };
+    LeftClickOnlyTextButton vst3RackButton{ "VST" };
+    std::unique_ptr<juce::DocumentWindow> vst3RackWindow;
+    void showVst3RackWindow();
     std::array<NonlinearFaderSlider, NinjamVst3AudioProcessor::maxLocalChannels> localFaders;
     std::array<MasterPeakMeter, NinjamVst3AudioProcessor::maxLocalChannels> localPeakMeters;
     std::array<juce::ComboBox, NinjamVst3AudioProcessor::maxLocalChannels> localInputModeSelectors;

@@ -22,6 +22,7 @@
 #include "SshTunnel.h"
 #include "SessionRecorder.h"
 #include "NtpClient.h"
+#include "Vst3PluginRack.h"
 
 #ifndef NINJAMPLUS_HAS_H264_DECODE
 #define NINJAMPLUS_HAS_H264_DECODE 0
@@ -239,6 +240,11 @@ public:
     bool stopSessionRecording();
     bool isSessionRecording() const;
     bool isSessionRecordingFinishing() const;
+    // When false (default), multitrack users (local and remote) are recorded as a
+    // single stereo mixdown, the same thing vanilla NINJAM clients hear. When true,
+    // every multitrack lane is recorded. Takes effect on the next recording start.
+    void setSessionRecordMultitracks(bool shouldRecordMultitracks);
+    bool getSessionRecordMultitracks() const;
     juce::String getSessionRecordingStatus() const;
     juce::File getSessionRecordingFile() const;
 
@@ -291,6 +297,20 @@ public:
     int getLocalChordMemoryKb() const;
     void setLocalMonitorEnabled(bool enabled);
     bool isLocalMonitorEnabled() const;
+    static constexpr int maxVst3Plugins = Vst3PluginRack::numSlots;
+    bool isVst3HostingAvailable() const;
+    bool isVst3ScanInProgress() const;
+    Vst3PluginRack::ScanStatus getVst3ScanStatus() const;
+    juce::StringArray getVst3PluginSearchPaths() const;
+    void setVst3PluginSearchPaths(const juce::StringArray& paths);
+    void scanVst3Plugins(const juce::File& folder = {});
+    juce::Array<juce::PluginDescription> getVst3PluginDescriptions() const;
+    juce::String getVst3PluginName(int slot) const;
+    bool isVst3PluginLoading(int slot) const;
+    juce::String getVst3PluginError(int slot) const;
+    juce::AudioProcessor* getVst3PluginForEditor(int slot) const;
+    void loadVst3Plugin(int slot, const juce::PluginDescription& description);
+    void unloadVst3Plugin(int slot);
     void setFxReverbEnabled(bool enabled);
     bool isFxReverbEnabled() const;
     void setFxDelayEnabled(bool enabled);
@@ -519,6 +539,8 @@ public:
     void resetRemoteUserIndexState(int userIndex, const juce::String& userName);
 
     void setSpreadOutputsEnabled(bool shouldEnable);
+    // Spread: give every connected user their own stereo output pair (message thread).
+    void applySpreadOutputAssignments();
     bool isSpreadOutputsEnabled() const;
     void setSpreadOutputStartPair(int pair);
     int getSpreadOutputStartPair() const;
@@ -532,6 +554,7 @@ public:
     // NTP clock sync accessors for UI display
     bool isNtpSynced() const;
     bool isNtpSyncInProgress() const;
+    void beginNtpSyncAttempt(bool announceResult);
     double getNtpOffsetMs() const;
 
     // VDO TURN Mode: forces VDO.Ninja through TURN relay over TCP.
@@ -834,6 +857,19 @@ private:
 
     juce::AudioBuffer<float> tempInputBuffer;
     juce::AudioBuffer<float> localChannelBuffer;
+    Vst3PluginRack vst3PluginRack;
+    // Latency this processor imposes on the audio passing through it, which the host
+    // uses to delay the rest of the project by the same amount.
+    //
+    // The VST3 rack delay-compensates the local input channel entirely inside
+    // Vst3PluginRack::process (dry signal and hosted instruments are aligned there),
+    // while the jam audio and the metronome written straight into the output buses by
+    // ninjamClient.AudioProc() are never delayed. Reporting the rack latency would
+    // therefore make the host delay every other track further than the audio this
+    // plugin emits, which is heard as a metronome that plays early and drifts again
+    // whenever a hosted plugin changes its reported latency. The output buses really
+    // do carry zero latency, so zero is what gets reported.
+    static constexpr int reportedOutputLatencySamples = 0;
     juce::AudioBuffer<float> localMixBuffer;   // 1-ch mix used by multiChanAuto Vorbis slot
     juce::AudioBuffer<float> voiceChannelBuffer;
     juce::AudioBuffer<float> masterChordScratchBuffer;
@@ -1082,7 +1118,9 @@ private:
     std::atomic<float> cachedNinjamBpm { 120.0f };
 
     std::atomic<bool> spreadOutputsEnabled { false };
-    std::atomic<int> spreadOutputStartPair { 0 };
+    std::atomic<int> spreadOutputStartPair { 1 }; // 0 = Out 1/2 (main mix), so users default to 3/4 upwards
+    double lastSpreadOutputApplyMs = 0.0;
+    std::map<juce::String, double> userOutputLastSeenMs; // spread: when each assigned user was last connected
     std::atomic<bool> softLimiterEnabled { false };
     std::atomic<bool> dspLimiterEnabled { false };
     std::atomic<float> limiterThresholdDb { 0.0f };
@@ -1091,9 +1129,12 @@ private:
 
     std::map<int, bool> userClipEnabled;
     std::map<int, float> userPanOverrides;
-    std::map<juce::String, int> userOutputAssignment;
+    std::map<juce::String, int> userOutputAssignment; // short user name -> output pair (held after they leave)
     std::map<int, float> userBaseVolume;
     std::map<juce::String, float> userVolumeByName;
+    // Mute choices belong to a remote person, not their transient NINJAM roster index.
+    // Entries survive roster removal so a rejoining person retains their setting.
+    std::map<juce::String, bool> userMuteByName;
     std::map<int, juce::String> remoteUserNameByIndex;
 
     std::atomic<SyncMode> syncMode { SyncMode::off };
@@ -1250,6 +1291,8 @@ private:
     juce::String sshTunnelKeyFile;
     ninjamplus::SshTunnel sshTunnel;
     SessionRecorder sessionRecorder;
+    std::atomic<bool> sessionRecordMultitracksSetting { false };
+    std::atomic<bool> sessionRecordingMultitracks { false }; // snapshot for the active recording
     std::atomic<bool> vdoVideoSyncEnabled { false };
     std::atomic<bool> vdoCarrierChannelConfigured { false };
     mutable juce::CriticalSection vdoRoomLock;
@@ -1423,6 +1466,9 @@ private:
     std::map<juce::String, double> pendingTransportProbeSentMsById;
     std::map<juce::String, long long> remoteLatencyLastAppliedIntervalByUser;
     std::map<juce::String, bool> remoteNtpBufferAppliedByUser;
+    // Peers whose camera buffer came from the NTP grid estimate (no audio
+    // GUID yet). A later GUID-exact measurement overrides the estimate.
+    std::map<juce::String, bool> remoteNtpBufferEstimatedByUser;
     std::deque<juce::String> recentVideoTimingChangeEventIds;
     int lastLatencyTimingBpi = -1;
     int lastLatencyTimingLength = -1;
@@ -1460,6 +1506,8 @@ private:
     std::atomic<bool> ntpSynced { false };
     std::atomic<bool> ntpSyncInProgress { false };
     std::future<void> ntpSyncFuture;
+    double lastNtpSyncAttemptMs = 0.0;
+    int ntpSyncAttemptCount = 0;
 
     struct PendingMediaItem
     {
@@ -1592,7 +1640,8 @@ private:
     void applyRemoteLatencyMeasurement(const juce::String& senderKey,
                                        const PendingRemoteIntervalStart& pending,
                                        double playbackNtpMs,
-                                       double measuredAtMs, int elapsedMs = -1);
+                                       double measuredAtMs, int elapsedMs = -1,
+                                       bool authoritative = true);
     void resetIntervalSyncTimingCache();
     bool consumeVideoTimingChangeEvent(const juce::String& eventId);
     void broadcastVideoTimingChange(double previousBpm, double newBpm, int bpi, int length, int timingDelayDeltaMs);
@@ -1648,6 +1697,7 @@ private:
     bool getZapVideoFrameJpeg(const juce::String& streamKey, int requestedFrameIndex, juce::MemoryBlock& jpegData) const;
     void clearZapVideoFrameState();
     void stopNinjamZapVideoTransportForDisconnect();
+    void restoreRemoteUserMutePreferences();
     void syncLocalIntervalChannelConfig();
     bool isRemoteOpusMultichannelPeer(int userIndex) const;
     void refreshRemoteOpusUserSnapshots();

@@ -8167,6 +8167,335 @@ void CustomKnobLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, in
     g.fillEllipse(dotX - 2.0f, dotY - 2.0f, 4.0f, 4.0f);
 }
 
+namespace
+{
+class Vst3PluginEditorWindow final : public juce::DocumentWindow
+{
+public:
+    Vst3PluginEditorWindow(const juce::String& title, juce::AudioProcessorEditor* editor)
+        : juce::DocumentWindow(title, juce::Colours::black, juce::DocumentWindow::closeButton)
+    {
+        setUsingNativeTitleBar(true);
+        setResizable(true, false);
+        setContentOwned(editor, true);
+        centreWithSize(getWidth(), getHeight());
+    }
+
+    void closeButtonPressed() override
+    {
+        setVisible(false);
+    }
+};
+
+class Vst3RackContent final : public juce::Component,
+                              private juce::Timer
+{
+public:
+    explicit Vst3RackContent(NinjamVst3AudioProcessor& processorIn)
+        : processor(processorIn)
+    {
+        addAndMakeVisible(scanButton);
+        scanButton.setButtonText("Scan VST3 folders");
+        scanButton.setTooltip("Scan the default VST3 locations and every additional folder below");
+        scanButton.onClick = [this] { processor.scanVst3Plugins(); };
+        addAndMakeVisible(folderButton);
+        folderButton.setButtonText("Add folder...");
+        folderButton.onClick = [this] { chooseFolder(); };
+        addAndMakeVisible(searchPathsSelector);
+        searchPathsSelector.setTooltip("Additional VST3 folders; default system locations are always searched");
+        searchPathsSelector.onChange = [this]
+        {
+            removePathButton.setEnabled(searchPathsSelector.getSelectedId() > 0);
+        };
+        addAndMakeVisible(removePathButton);
+        removePathButton.setButtonText("Remove");
+        removePathButton.onClick = [this] { removeSelectedSearchPath(); };
+        refreshSearchPaths();
+        addAndMakeVisible(statusLabel);
+        statusLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+        statusLabel.setText("Default VST3 locations are always scanned; extra folders are optional.",
+                            juce::dontSendNotification);
+        addAndMakeVisible(scanPluginLabel);
+        scanPluginLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+        addAndMakeVisible(scanFolderLabel);
+        scanFolderLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+        for (int slot = 0; slot < NinjamVst3AudioProcessor::maxVst3Plugins; ++slot)
+        {
+            auto& name = names[(size_t)slot];
+            name.setColour(juce::Label::textColourId, juce::Colours::white);
+            name.setText("Slot " + juce::String(slot + 1) + ": Empty", juce::dontSendNotification);
+            addAndMakeVisible(name);
+            loadButtons[(size_t)slot].setButtonText("Load");
+            loadButtons[(size_t)slot].onClick = [this, slot] { showPluginMenu(slot); };
+            addAndMakeVisible(loadButtons[(size_t)slot]);
+            editButtons[(size_t)slot].setButtonText("Edit");
+            editButtons[(size_t)slot].onClick = [this, slot] { showPluginEditor(slot); };
+            addAndMakeVisible(editButtons[(size_t)slot]);
+            removeButtons[(size_t)slot].setButtonText("Remove");
+            removeButtons[(size_t)slot].onClick = [this, slot] { removePlugin(slot); };
+            addAndMakeVisible(removeButtons[(size_t)slot]);
+        }
+        const bool available = processor.isVst3HostingAvailable();
+        scanButton.setEnabled(available);
+        folderButton.setEnabled(available);
+        startTimerHz(5);
+        refresh();
+    }
+
+    ~Vst3RackContent() override
+    {
+        stopTimer();
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(12);
+        auto top = area.removeFromTop(28);
+        scanButton.setBounds(top.removeFromLeft(185));
+        top.removeFromLeft(8);
+        folderButton.setBounds(top.removeFromLeft(120));
+        area.removeFromTop(6);
+        auto pathRow = area.removeFromTop(28);
+        searchPathsSelector.setBounds(pathRow.removeFromLeft(pathRow.getWidth() - 88));
+        pathRow.removeFromLeft(6);
+        removePathButton.setBounds(pathRow);
+        area.removeFromTop(6);
+        statusLabel.setBounds(area.removeFromTop(18));
+        scanPluginLabel.setBounds(area.removeFromTop(18));
+        scanFolderLabel.setBounds(area.removeFromTop(18));
+        area.removeFromTop(4);
+        for (int slot = 0; slot < NinjamVst3AudioProcessor::maxVst3Plugins; ++slot)
+        {
+            auto row = area.removeFromTop(34);
+            names[(size_t)slot].setBounds(row.removeFromLeft(juce::jmax(100, row.getWidth() - 190)));
+            loadButtons[(size_t)slot].setBounds(row.removeFromLeft(55));
+            row.removeFromLeft(4);
+            editButtons[(size_t)slot].setBounds(row.removeFromLeft(55));
+            row.removeFromLeft(4);
+            removeButtons[(size_t)slot].setBounds(row.removeFromLeft(65));
+        }
+    }
+
+private:
+    NinjamVst3AudioProcessor& processor;
+    juce::TextButton scanButton;
+    juce::TextButton folderButton;
+    juce::ComboBox searchPathsSelector;
+    juce::TextButton removePathButton;
+    juce::Label statusLabel;
+    juce::Label scanPluginLabel;
+    juce::Label scanFolderLabel;
+    std::array<juce::Label, NinjamVst3AudioProcessor::maxVst3Plugins> names;
+    std::array<juce::TextButton, NinjamVst3AudioProcessor::maxVst3Plugins> loadButtons;
+    std::array<juce::TextButton, NinjamVst3AudioProcessor::maxVst3Plugins> editButtons;
+    std::array<juce::TextButton, NinjamVst3AudioProcessor::maxVst3Plugins> removeButtons;
+    std::array<std::unique_ptr<Vst3PluginEditorWindow>, NinjamVst3AudioProcessor::maxVst3Plugins> pluginEditorWindows;
+    std::array<juce::AudioProcessor*, NinjamVst3AudioProcessor::maxVst3Plugins> lastPluginPointers {};
+    std::unique_ptr<juce::FileChooser> folderChooser;
+
+    void timerCallback() override
+    {
+        refresh();
+    }
+
+    void refresh()
+    {
+        for (int slot = 0; slot < NinjamVst3AudioProcessor::maxVst3Plugins; ++slot)
+        {
+            const auto pluginName = processor.getVst3PluginName(slot);
+            const bool loading = processor.isVst3PluginLoading(slot);
+            auto* plugin = processor.getVst3PluginForEditor(slot);
+            if (lastPluginPointers[(size_t)slot] != plugin)
+            {
+                closePluginEditor(slot);
+                lastPluginPointers[(size_t)slot] = plugin;
+            }
+            names[(size_t)slot].setText("Slot " + juce::String(slot + 1) + ": "
+                                             + (loading ? "Loading..." : pluginName.isNotEmpty() ? pluginName : "Empty"),
+                                         juce::dontSendNotification);
+            editButtons[(size_t)slot].setEnabled(plugin != nullptr && plugin->hasEditor());
+            removeButtons[(size_t)slot].setEnabled(pluginName.isNotEmpty());
+            const auto error = processor.getVst3PluginError(slot);
+            if (error.isNotEmpty())
+                statusLabel.setText(error, juce::dontSendNotification);
+        }
+        const auto scan = processor.getVst3ScanStatus();
+        if (processor.isVst3ScanInProgress())
+        {
+            if (scan.total > 0)
+            {
+                statusLabel.setText("Scanning candidate " + juce::String(scan.scanned + 1) + "/"
+                                        + juce::String(scan.total) + " - "
+                                        + juce::String(scan.remaining) + " remaining",
+                                    juce::dontSendNotification);
+            }
+            else
+            {
+                statusLabel.setText("Searching VST3 locations...", juce::dontSendNotification);
+            }
+            scanPluginLabel.setText("Current VST3: " + scan.pluginName, juce::dontSendNotification);
+            scanPluginLabel.setTooltip(scan.pluginName);
+            scanFolderLabel.setText("Folder: " + scan.folder, juce::dontSendNotification);
+            scanFolderLabel.setTooltip(scan.folder);
+        }
+        else if (!processor.isVst3HostingAvailable())
+        {
+            statusLabel.setText("VST3 hosting is unavailable in this build.", juce::dontSendNotification);
+        }
+        else if (scan.complete && scan.total >= 0
+                 && (statusLabel.getText().startsWith("Scanning") || statusLabel.getText().startsWith("Searching")))
+        {
+            statusLabel.setText("Scan complete: " + juce::String(scan.scanned) + "/"
+                                    + juce::String(scan.total) + " candidates. Select Load.",
+                                juce::dontSendNotification);
+            scanPluginLabel.setText("Current VST3: " + scan.pluginName, juce::dontSendNotification);
+            scanPluginLabel.setTooltip(scan.pluginName);
+            scanFolderLabel.setText("Folder: " + scan.folder, juce::dontSendNotification);
+            scanFolderLabel.setTooltip(scan.folder);
+        }
+    }
+
+    void refreshSearchPaths()
+    {
+        const auto paths = processor.getVst3PluginSearchPaths();
+        searchPathsSelector.clear(juce::dontSendNotification);
+        for (int i = 0; i < paths.size(); ++i)
+            searchPathsSelector.addItem(paths[i], i + 1);
+        if (!paths.isEmpty())
+            searchPathsSelector.setSelectedId(1, juce::dontSendNotification);
+        searchPathsSelector.setEnabled(!paths.isEmpty());
+        removePathButton.setEnabled(searchPathsSelector.getSelectedId() > 0);
+    }
+
+    void saveSearchPaths()
+    {
+        auto options = makeSettingsOptions();
+        juce::PropertiesFile props(options);
+        props.setValue("vst3PluginSearchPaths", processor.getVst3PluginSearchPaths().joinIntoString("\n"));
+        props.saveIfNeeded();
+    }
+
+    void chooseFolder()
+    {
+        folderChooser = std::make_unique<juce::FileChooser>("Add a VST3 search folder", juce::File(), "", true);
+        juce::Component::SafePointer<Vst3RackContent> safeThis(this);
+        folderChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                                   [safeThis](const juce::FileChooser& chooser)
+        {
+            if (safeThis == nullptr || !chooser.getResult().isDirectory())
+                return;
+
+            auto paths = safeThis->processor.getVst3PluginSearchPaths();
+            const auto selectedPath = chooser.getResult().getFullPathName();
+            if (!paths.contains(selectedPath, true))
+            {
+                paths.add(selectedPath);
+                safeThis->processor.setVst3PluginSearchPaths(paths);
+                safeThis->saveSearchPaths();
+                safeThis->refreshSearchPaths();
+            }
+        });
+    }
+
+    void removeSelectedSearchPath()
+    {
+        auto paths = processor.getVst3PluginSearchPaths();
+        const int index = searchPathsSelector.getSelectedId() - 1;
+        if (index < 0 || index >= paths.size())
+            return;
+        paths.remove(index);
+        processor.setVst3PluginSearchPaths(paths);
+        saveSearchPaths();
+        refreshSearchPaths();
+    }
+
+    void showPluginMenu(int slot)
+    {
+        auto descriptions = processor.getVst3PluginDescriptions();
+        juce::PopupMenu menu;
+        juce::PopupMenu scanMenu;
+        scanMenu.addItem(20001, "Scan standard VST3 folders");
+        scanMenu.addItem(20002, "Scan a custom folder...");
+        menu.addSubMenu("Scan", scanMenu);
+        if (descriptions.isEmpty())
+            menu.addItem(20003, "No plug-ins found yet", false, false);
+        else
+            juce::KnownPluginList::addToMenu(menu, descriptions, juce::KnownPluginList::sortAlphabetically);
+
+        juce::Component::SafePointer<Vst3RackContent> safeThis(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&loadButtons[(size_t)slot]),
+                           [safeThis, slot, descriptions](int result)
+        {
+            if (safeThis == nullptr || result == 0)
+                return;
+            if (result == 20001)
+            {
+                safeThis->processor.scanVst3Plugins();
+                return;
+            }
+            if (result == 20002)
+            {
+                safeThis->chooseFolder();
+                return;
+            }
+            const int index = juce::KnownPluginList::getIndexChosenByMenu(descriptions, result);
+            if (index >= 0 && index < descriptions.size())
+            {
+                safeThis->closePluginEditor(slot);
+                safeThis->processor.loadVst3Plugin(slot, descriptions.getReference(index));
+            }
+        });
+    }
+
+    void showPluginEditor(int slot)
+    {
+        if (pluginEditorWindows[(size_t)slot] != nullptr && pluginEditorWindows[(size_t)slot]->isVisible())
+        {
+            pluginEditorWindows[(size_t)slot]->toFront(true);
+            return;
+        }
+        auto* plugin = processor.getVst3PluginForEditor(slot);
+        auto* editor = plugin != nullptr ? plugin->createEditorIfNeeded() : nullptr;
+        if (editor == nullptr)
+            return;
+        pluginEditorWindows[(size_t)slot] = std::make_unique<Vst3PluginEditorWindow>(processor.getVst3PluginName(slot), editor);
+        pluginEditorWindows[(size_t)slot]->setVisible(true);
+        pluginEditorWindows[(size_t)slot]->toFront(true);
+    }
+
+    void closePluginEditor(int slot)
+    {
+        pluginEditorWindows[(size_t)slot].reset();
+    }
+
+    void removePlugin(int slot)
+    {
+        closePluginEditor(slot);
+        processor.unloadVst3Plugin(slot);
+        statusLabel.setText({}, juce::dontSendNotification);
+        refresh();
+    }
+};
+
+class Vst3RackWindow final : public juce::DocumentWindow
+{
+public:
+    explicit Vst3RackWindow(NinjamVst3AudioProcessor& processor)
+        : juce::DocumentWindow("Local Channel VST3 Rack and Search Paths", juce::Colour(0xff202428), juce::DocumentWindow::closeButton)
+    {
+        setUsingNativeTitleBar(true);
+        setResizable(true, true);
+        setContentOwned(new Vst3RackContent(processor), true);
+        centreWithSize(560, 340);
+    }
+
+    void closeButtonPressed() override
+    {
+        setVisible(false);
+    }
+};
+}
+
 NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p), intervalDisplay(p), userList(p)
 {
@@ -8455,8 +8784,31 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     updateRecordButtonColor();
 
     addAndMakeVisible(recordFolderButton);
-    recordFolderButton.setTooltip("Choose folder for session recordings");
-    recordFolderButton.onClick = [this] { chooseRecordFolder(); markPersistentSettingsDirty(); };
+    recordFolderButton.setTooltip("Recording options: choose the folder, and whether multitrack users are recorded as a stereo mixdown or as separate tracks");
+    recordFolderButton.onClick = [this]
+    {
+        const bool multitracks = audioProcessor.getSessionRecordMultitracks();
+        juce::PopupMenu menu;
+        menu.addItem(1, "Choose recording folder...");
+        menu.addSeparator();
+        menu.addItem(2, "Record all multitracks (instead of stereo mixdowns)", true, multitracks);
+        if (audioProcessor.isSessionRecording())
+            menu.addItem(3, "(multitrack setting applies to the next recording)", false, false);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&recordFolderButton),
+            [this, multitracks](int result)
+            {
+                if (result == 1)
+                {
+                    chooseRecordFolder();
+                    markPersistentSettingsDirty();
+                }
+                else if (result == 2)
+                {
+                    audioProcessor.setSessionRecordMultitracks(!multitracks);
+                    markPersistentSettingsDirty();
+                }
+            });
+    };
 
     addAndMakeVisible(recordStatusLabel);
     recordStatusLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
@@ -8485,6 +8837,9 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     addAndMakeVisible(spreadOutputsButton);
     spreadOutputsButton.setClickingTogglesState(true);
     spreadOutputsButton.setToggleState(false, juce::dontSendNotification);
+    spreadOutputsButton.setTooltip("Give each remote user their own stereo output (Out 3/4, 5/6, ...). Out 1/2 stays your local/main mix. "
+                                   "A user who leaves keeps their output in case they return, until all outputs are needed. "
+                                   "Start pair is in the settings menu; plugin hosts must have the extra output buses enabled.");
     spreadOutputsButton.onClick = [this]
     {
         audioProcessor.setSpreadOutputsEnabled(spreadOutputsButton.getToggleState());
@@ -8509,6 +8864,11 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     removeLocalChannelButton.setButtonText("-");
     removeLocalChannelButton.setTooltip("Remove Channel");
     addAndMakeVisible(autoTuneButton);
+    addAndMakeVisible(vst3RackButton);
+    vst3RackButton.setEnabled(audioProcessor.isVst3HostingAvailable());
+    vst3RackButton.setTooltip("Open the four-slot VST3 instrument/effect rack for Local Channel 1");
+    vst3RackButton.onClick = [this] { showVst3RackWindow(); };
+    vst3RackButton.setButtonText("VST");
     autoTuneButton.setButtonText("AT");
     autoTuneButton.setTooltip("Auto-Tune (right-click for scale/key/quality)");
     autoTuneButton.setClickingTogglesState(true);
@@ -9294,8 +9654,23 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     }
 }
 
+void NinjamVst3AudioProcessorEditor::showVst3RackWindow()
+{
+    if (vst3RackWindow == nullptr)
+    {
+        vst3RackWindow = std::make_unique<Vst3RackWindow>(audioProcessor);
+        vst3RackWindow->setVisible(true);
+    }
+    else
+    {
+        vst3RackWindow->setVisible(true);
+        vst3RackWindow->toFront(true);
+    }
+}
+
 NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
 {
+    vst3RackWindow.reset();
     savePersistentSettingsToDisk();
 
     // Stop periodic UI ticks first so timerCallback won't touch UI-owned resources
@@ -9887,6 +10262,11 @@ void NinjamVst3AudioProcessorEditor::resized()
         const auto pulseBounds = col;
         auto meterArea = col.removeFromLeft(meterWidth);
         auto nameArea = col.removeFromTop(18);
+        const bool showVst3Rack = i == 0 && audioProcessor.isVst3HostingAvailable();
+        auto vstArea = showVst3Rack ? col.removeFromTop(20) : juce::Rectangle<int>();
+        vst3RackButton.setVisible(showVst3Rack);
+        if (i == 0)
+            vst3RackButton.setBounds(vstArea.reduced(1, 1));
         auto dbArea = col.removeFromBottom(16);
         auto inputArea = col.removeFromBottom(20);
         auto inputModeArea = col.removeFromBottom(20);
@@ -10026,6 +10406,10 @@ void NinjamVst3AudioProcessorEditor::resized()
 void NinjamVst3AudioProcessorEditor::timerCallback()
 {
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    int loadedVst3Count = 0;
+    for (int slot = 0; slot < NinjamVst3AudioProcessor::maxVst3Plugins; ++slot)
+        loadedVst3Count += audioProcessor.getVst3PluginName(slot).isNotEmpty() ? 1 : 0;
+    vst3RackButton.setButtonText("VST " + juce::String(loadedVst3Count) + "/4");
     const bool abletonHostEditor = !audioProcessor.isStandaloneWrapper() && isAbletonLiveHost();
 
     if (automaticUpdateCheckDueMs > 0.0 && nowMs >= automaticUpdateCheckDueMs)
@@ -11383,7 +11767,9 @@ void NinjamVst3AudioProcessorEditor::savePersistentSettingsToDisk(bool includePr
     props.setValue("videoBgEnabled", videoBgToggle.getToggleState());
     props.setValue("autoLevelEnabled", autoLevelButton.getToggleState());
     props.setValue("spreadOutputs", spreadOutputsButton.getToggleState());
-    props.setValue("spreadOutputStartPair", audioProcessor.getSpreadOutputStartPair());
+    // V2: the default moved from Out 1/2 to Out 3/4 so users no longer share
+    // the main mix; old saved values were almost always the old default.
+    props.setValue("spreadOutputStartPairV2", audioProcessor.getSpreadOutputStartPair());
     props.setValue("abletonWindowSizePreset", abletonWindowSizePreset);
     props.setValue("abletonChatWindowSizePreset", abletonChatWindowSizePreset);
     props.setValue("abletonSamplerWindowSizePreset", abletonSamplerWindowSizePreset);
@@ -11446,6 +11832,7 @@ void NinjamVst3AudioProcessorEditor::savePersistentSettingsToDisk(bool includePr
         props.setValue("texture", textureFiles[textureIdx].getFileName());
 
     props.setValue("recordFolder", recordFolder.getFullPathName());
+    props.setValue("recordMultitracks", audioProcessor.getSessionRecordMultitracks());
 
     if (includeProcessorState)
     {
@@ -11474,6 +11861,12 @@ void NinjamVst3AudioProcessorEditor::loadPersistentSettingsFromDisk()
 
     juce::PropertiesFile props(popts);
     logNinjamStartupTiming("editor.settings.propsLoad");
+    if (audioProcessor.isVst3HostingAvailable())
+    {
+        juce::StringArray vst3SearchPaths;
+        vst3SearchPaths.addLines(props.getValue("vst3PluginSearchPaths"));
+        audioProcessor.setVst3PluginSearchPaths(vst3SearchPaths);
+    }
 
     // Only restore the full processor state on the very first editor open.
     // On subsequent GUI reopens, the processor already has live state (playing
@@ -11526,7 +11919,7 @@ void NinjamVst3AudioProcessorEditor::loadPersistentSettingsFromDisk()
     const bool spreadOutputs = props.getBoolValue("spreadOutputs", spreadOutputsButton.getToggleState());
     spreadOutputsButton.setToggleState(spreadOutputs, juce::dontSendNotification);
     audioProcessor.setSpreadOutputsEnabled(spreadOutputs);
-    audioProcessor.setSpreadOutputStartPair(props.getIntValue("spreadOutputStartPair", 0));
+    audioProcessor.setSpreadOutputStartPair(props.getIntValue("spreadOutputStartPairV2", 1));
 
     audioProcessor.setLocalChatColourKey(props.getValue("chatColourKey", audioProcessor.getLocalChatColourKey()));
     setChatWindowColourKey(props.getValue("chatWindowColourKey", chatWindowColourKey), false);
@@ -11534,6 +11927,8 @@ void NinjamVst3AudioProcessorEditor::loadPersistentSettingsFromDisk()
     setChatTtsVolume((float)props.getDoubleValue("chatTtsVolume", chatTtsVolume), false);
     setChatTtsOutputId(props.getValue("chatTtsOutputId", chatTtsOutputId), false);
     setChatTtsEnabled(props.getBoolValue("chatTtsEnabled", chatTtsEnabled), false);
+
+    audioProcessor.setSessionRecordMultitracks(props.getBoolValue("recordMultitracks", false));
 
     {
         const juce::String savedRecordFolder = props.getValue("recordFolder", "");
@@ -13513,6 +13908,8 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
         menu.addItem(40, "Standalone Settings...");
         menu.addSeparator();
     }
+    if (audioProcessor.isVst3HostingAvailable())
+        menu.addItem(76, "VST3 Paths and Scanner...");
 
     menu.addItem(41, "Midi Settings");
     menu.addItem(42, "Enable Chord Detection", true, audioProcessor.isChordDetectionEnabled());
@@ -13555,9 +13952,11 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
         {
             const int leftCh = pair * 2 + 1;
             const int rightCh = leftCh + 1;
-            const auto label = pair == 0
-                ? juce::String("Out 1/2 (default)")
-                : juce::String("Out ") + juce::String(leftCh) + "/" + juce::String(rightCh);
+            auto label = juce::String("Out ") + juce::String(leftCh) + "/" + juce::String(rightCh);
+            if (pair == 0)
+                label << " (shared with main mix)";
+            else if (pair == 1)
+                label << " (default)";
             spreadStartPairMenu.addItem(spreadStartPairMenuIdBase + pair, label, true, currentStartPair == pair);
         }
         menu.addSubMenu("Spread Output Start Pair", spreadStartPairMenu);
@@ -13599,6 +13998,11 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
             {
                 if (standaloneOptionsMenuHandler)
                     standaloneOptionsMenuHandler(&optionsButton);
+                return;
+            }
+            if (result == 76)
+            {
+                showVst3RackWindow();
                 return;
             }
             if (result == 41)

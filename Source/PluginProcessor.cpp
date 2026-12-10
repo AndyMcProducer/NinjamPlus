@@ -6140,7 +6140,12 @@ NinjamVst3AudioProcessor::NinjamVst3AudioProcessor()
         localChannelPeaks[(size_t)i].store(0.0f);
         localChannelPeaksL[(size_t)i].store(0.0f);
         localChannelPeaksR[(size_t)i].store(0.0f);
-        localChannelInputs[(size_t)i].store(-1);
+        // Default each local channel to its own mono input rather than the first
+        // stereo pair. A negative index encodes "stereo pair (-1 - pairIndex)", so
+        // the previous default of -1 captured local channel 1 from inputs 1/2 summed
+        // at 0.5 gain and announced a stereo NINJAM channel even when the DAW feeds a
+        // single mono source into a stereo bus.
+        localChannelInputs[(size_t)i].store(i);
         localChannelReverbSends[(size_t)i].store(0.0f);
         localChannelDelaySends[(size_t)i].store(0.0f);
         localChannelNames[(size_t)i] = buildDefaultLocalChannelName(i);
@@ -6186,7 +6191,7 @@ NinjamVst3AudioProcessor::NinjamVst3AudioProcessor()
     chordAnalyzer = std::make_unique<BatchedChordAnalyzer>();
     linkTimingState = std::make_unique<LinkTimingState>();
 
-    setLatencySamples(0);
+    setLatencySamples(reportedOutputLatencySamples);
     startTimer(20); // Run NINJAM client loop every 20ms
 
     zapChunkProcessingThread = std::make_unique<ZapChunkProcessingThread>(*this);
@@ -6230,19 +6235,7 @@ NinjamVst3AudioProcessor::NinjamVst3AudioProcessor()
 
     // Start NTP sync in background on startup so the Online Clock is available
     // even before connecting to a NINJAM server.
-    ntpSyncInProgress.store(true, std::memory_order_release);
-    ntpSyncFuture = std::async(std::launch::async, [this]() {
-        if (ntpClient.sync())
-        {
-            ntpOffsetMs.store(ntpClient.getOffsetMs(), std::memory_order_release);
-            ntpSynced.store(true, std::memory_order_release);
-        }
-        else
-        {
-            ntpSynced.store(false, std::memory_order_release);
-        }
-        ntpSyncInProgress.store(false, std::memory_order_release);
-    });
+    beginNtpSyncAttempt(false);
 }
 
 void NinjamVst3AudioProcessor::connectToServer(juce::String host, juce::String user, juce::String pass)
@@ -6372,6 +6365,7 @@ void NinjamVst3AudioProcessor::connectToServer(juce::String host, juce::String u
         pendingTransportProbeSentMsById.clear();
         remoteLatencyLastAppliedIntervalByUser.clear();
         remoteNtpBufferAppliedByUser.clear();
+        remoteNtpBufferEstimatedByUser.clear();
         remoteLatencyAverageByUser.clear();
         remoteLatencyFirmDelayMsByUser.clear();
         remoteVideoBufferRefreshIdByUser.clear();
@@ -6464,6 +6458,7 @@ void NinjamVst3AudioProcessor::disconnectFromServer()
         pendingTransportProbeSentMsById.clear();
         remoteLatencyLastAppliedIntervalByUser.clear();
         remoteNtpBufferAppliedByUser.clear();
+        remoteNtpBufferEstimatedByUser.clear();
         remoteLatencyAverageByUser.clear();
         remoteLatencyFirmDelayMsByUser.clear();
         remoteVideoBufferRefreshIdByUser.clear();
@@ -7992,6 +7987,7 @@ void NinjamVst3AudioProcessor::resetIntervalSyncTimingCache()
     pendingTransportProbeSentMsById.clear();
     remoteLatencyLastAppliedIntervalByUser.clear();
     remoteNtpBufferAppliedByUser.clear();
+    remoteNtpBufferEstimatedByUser.clear();
     remoteLatencyAverageByUser.clear();
     remoteLatencyFirmDelayMsByUser.clear();
     remoteVideoBufferRefreshIdByUser.clear();
@@ -8031,6 +8027,7 @@ void NinjamVst3AudioProcessor::invalidateIntervalSyncLatencyState(bool keepRemot
     pendingTransportProbeSentMsById.clear();
     remoteLatencyLastAppliedIntervalByUser.clear();
     remoteNtpBufferAppliedByUser.clear();
+    remoteNtpBufferEstimatedByUser.clear();
     remoteLatencyAverageByUser.clear();
     if (!keepRemoteServerLatency)
     {
@@ -8291,6 +8288,7 @@ void NinjamVst3AudioProcessor::pruneDisconnectedRemoteSyncState()
     prunePeerTimestampMap(lastSyncMessageAckMsByUser);
     prunePeerTimestampMap(lastIntervalSyncRouteByUser);
     prunePeerTimestampMap(remoteNtpBufferAppliedByUser);
+    prunePeerTimestampMap(remoteNtpBufferEstimatedByUser);
 
     for (auto it = remoteLatencyLastAppliedIntervalByUser.begin(); it != remoteLatencyLastAppliedIntervalByUser.end();)
     {
@@ -11728,30 +11726,56 @@ std::vector<NinjamVst3AudioProcessor::UserInfo> NinjamVst3AudioProcessor::getCon
 {
     std::vector<UserInfo> users;
     int numUsers = ninjamClient.GetNumUsers();
-    bool spread = spreadOutputsEnabled.load();
-
-    const int totalOutputChannels = juce::jmax(2, getTotalNumOutputChannels());
-    const int maxOutputPairs = juce::jmin(16, totalOutputChannels / 2);
-    std::set<int> reservedPairs;
-    if (spread)
-    {
-        for (auto& kv : userOutputAssignment)
-        {
-            int pair = kv.second;
-            if (pair >= 0 && pair < maxOutputPairs)
-                reservedPairs.insert(pair);
-        }
-
-        const juce::SpinLock::ScopedLockType endpointLock(linkAudioEndpointLock);
-        for (const auto& pair : remoteLinkAudioOutputPairs)
-        {
-            if (pair.second >= 0 && pair.second < maxOutputPairs)
-                reservedPairs.insert(pair.second);
-        }
-    }
+    const bool spread = spreadOutputsEnabled.load();
 
     std::set<int> usedPairsThisCall;
     std::set<int> activeUserIndexes;
+
+    // NJClient compacts its user list when someone leaves, so everyone after them
+    // moves down a slot. NJClient carries each person's mute/solo/volume/pan with
+    // them; our own index-keyed state must follow the person too, rather than being
+    // reset as if a stranger had taken the slot. Snapshot it before reassigning.
+    std::map<juce::String, int> previousIndexByName;
+    for (const auto& kv : remoteUserNameByIndex)
+        previousIndexByName[kv.second] = kv.first;
+    const auto previousBaseVolume = userBaseVolume;
+    const auto previousPanOverrides = userPanOverrides;
+    const auto previousClipEnabled = userClipEnabled;
+    const auto previousChordUserKeys = remoteChordUserKeys;
+    std::array<bool, maxRemoteChordUsers> previousChordEnabled {};
+    std::array<std::array<float, maxLocalChannels>, maxRemoteChordUsers> previousChannelGains {};
+    for (int idx = 0; idx < maxRemoteChordUsers; ++idx)
+    {
+        previousChordEnabled[(size_t)idx] = remoteChordDetectionEnabled[(size_t)idx].load(std::memory_order_relaxed);
+        for (int ch = 0; ch < maxLocalChannels; ++ch)
+            previousChannelGains[(size_t)idx][(size_t)ch] = remoteOpusChannelGains[(size_t)idx][(size_t)ch].load(std::memory_order_relaxed);
+    }
+
+    auto moveIndexStateToNewSlot = [&](int oldIndex, int newIndex)
+    {
+        auto moveEntry = [oldIndex, newIndex](auto& live, const auto& previous)
+        {
+            auto it = previous.find(oldIndex);
+            if (it != previous.end())
+                live[newIndex] = it->second;
+            else
+                live.erase(newIndex);
+        };
+        moveEntry(userBaseVolume, previousBaseVolume);
+        moveEntry(userPanOverrides, previousPanOverrides);
+        moveEntry(userClipEnabled, previousClipEnabled);
+
+        if (oldIndex >= 0 && oldIndex < maxRemoteChordUsers && newIndex >= 0 && newIndex < maxRemoteChordUsers)
+        {
+            remoteChordUserKeys[(size_t)newIndex] = previousChordUserKeys[(size_t)oldIndex];
+            remoteChordDetectionEnabled[(size_t)newIndex].store(previousChordEnabled[(size_t)oldIndex], std::memory_order_relaxed);
+            for (int ch = 0; ch < maxLocalChannels; ++ch)
+                remoteOpusChannelGains[(size_t)newIndex][(size_t)ch].store(previousChannelGains[(size_t)oldIndex][(size_t)ch],
+                                                                            std::memory_order_relaxed);
+            if (chordAnalyzer && chordAnalyzer->isPrepared())
+                chordAnalyzer->resetTrack(BatchedChordAnalyzer::remoteTrackIndexForUser(newIndex));
+        }
+    };
 
     for (int i=0; i<numUsers; ++i)
     {
@@ -11791,7 +11815,17 @@ std::vector<NinjamVst3AudioProcessor::UserInfo> NinjamVst3AudioProcessor::getCon
             auto identityIt = remoteUserNameByIndex.find(i);
             if (identityIt == remoteUserNameByIndex.end() || identityIt->second != fullName)
             {
-                resetRemoteUserIndexState(i, u.name);
+                auto previousIt = previousIndexByName.find(fullName);
+                if (previousIt != previousIndexByName.end() && previousIt->second != i)
+                {
+                    // Same person, new slot (someone ahead of them left): keep everything.
+                    moveIndexStateToNewSlot(previousIt->second, i);
+                }
+                else
+                {
+                    // Genuinely new person here: fresh state (mute restored by name).
+                    resetRemoteUserIndexState(i, u.name);
+                }
                 remoteUserNameByIndex[i] = fullName;
             }
 
@@ -11890,59 +11924,9 @@ std::vector<NinjamVst3AudioProcessor::UserInfo> NinjamVst3AudioProcessor::getCon
             }
             else if (spread)
             {
-                juce::String shortName = u.name;
-                auto itAssign = userOutputAssignment.find(shortName);
-                int desiredPair = -1;
-                const int startPair = spreadOutputStartPair.load(std::memory_order_relaxed);
-
-                if (itAssign != userOutputAssignment.end())
-                {
-                    desiredPair = itAssign->second;
-                }
-                else
-                {
-                    if ((int)reservedPairs.size() < maxOutputPairs)
-                    {
-                        for (int i = 0; i < maxOutputPairs; ++i)
-                        {
-                            int cand = (startPair + i) % maxOutputPairs;
-                            if (cand >= startPair && !reservedPairs.count(cand))
-                            {
-                                desiredPair = cand;
-                                reservedPairs.insert(cand);
-                                break;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        std::set<int> connectedNow = usedPairsThisCall;
-                        int fallback = -1;
-                        for (int i = 0; i < maxOutputPairs; ++i)
-                        {
-                            int cand = (startPair + i) % maxOutputPairs;
-                            if (cand >= startPair && !connectedNow.count(cand))
-                            {
-                                fallback = cand;
-                                break;
-                            }
-                        }
-                        if (fallback < 0)
-                            fallback = startPair;
-                        desiredPair = fallback;
-                    }
-
-                    userOutputAssignment[shortName] = desiredPair;
-                }
-
-                if (desiredPair >= 0)
-                {
-                    int desiredChannel = desiredPair * 2;
-                    if (u.outputChannel != desiredChannel)
-                        setUserOutput(i, desiredChannel);
-                    u.outputChannel = desiredChannel;
-                    usedPairsThisCall.insert(desiredPair);
-                }
+                // Pairs are assigned by applySpreadOutputAssignments() on the processor
+                // timer; just report what the user is actually routed to.
+                u.outputChannel = ninjamClient.GetUserChannelOutput(i, 0);
             }
 
             userBaseVolume[i] = u.volume;
@@ -12058,6 +12042,17 @@ std::vector<NinjamVst3AudioProcessor::UserInfo> NinjamVst3AudioProcessor::getCon
             chordAnalyzer->resetTrack(BatchedChordAnalyzer::remoteTrackIndexForUser(i));
     }
 
+    // Slots nobody (audible) occupies must not keep a departed user's solo/mute,
+    // otherwise solo would stay "active" after the solo'd user left.
+    for (int idx = 0; idx < maxRemoteChordUsers; ++idx)
+    {
+        if (activeUserIndexes.count(idx) == 0)
+        {
+            remoteOpusUserSolo[(size_t)idx].store(false, std::memory_order_relaxed);
+            remoteOpusUserMute[(size_t)idx].store(false, std::memory_order_relaxed);
+        }
+    }
+
     for (auto it = remoteUserNameByIndex.begin(); it != remoteUserNameByIndex.end();)
     {
         const int userIndex = it->first;
@@ -12082,6 +12077,7 @@ std::vector<NinjamVst3AudioProcessor::UserInfo> NinjamVst3AudioProcessor::getCon
                     remoteLatencyFirmDelayMsByUser.erase(removedUserKey);
                     remoteLatencyLastAppliedIntervalByUser.erase(removedUserKey);
                     remoteNtpBufferAppliedByUser.erase(removedUserKey);
+                    remoteNtpBufferEstimatedByUser.erase(removedUserKey);
                     remoteLatencyAverageByUser.erase(removedUserKey);
                     remoteVideoBufferRefreshIdByUser.erase(removedUserKey);
                     lastSentBufferMsByUser.erase(removedUserKey);
@@ -12146,10 +12142,18 @@ void NinjamVst3AudioProcessor::resetRemoteUserIndexState(int userIndex, const ju
     }
 
     float baseVol = 1.0f;
+    bool isMuted = false;
     const juce::String shortName = makeShortUserName(userName);
     auto byNameIt = userVolumeByName.find(shortName);
     if (byNameIt != userVolumeByName.end())
         baseVol = byNameIt->second;
+
+    auto muteByNameIt = userMuteByName.find(shortName);
+    if (muteByNameIt != userMuteByName.end())
+        isMuted = muteByNameIt->second;
+
+    if (userIndex >= 0 && userIndex < maxRemoteChordUsers)
+        remoteOpusUserMute[(size_t)userIndex].store(isMuted, std::memory_order_relaxed);
 
     for (int ch = 0; ch < 32; ++ch)
     {
@@ -12157,7 +12161,7 @@ void NinjamVst3AudioProcessor::resetRemoteUserIndexState(int userIndex, const ju
                                          false, false,
                                          true, baseVol,
                                          true, 0.0f,
-                                         true, false,
+                                         true, isMuted,
                                          true, false);
     }
 
@@ -12208,6 +12212,7 @@ void NinjamVst3AudioProcessor::resetRemoteUserIndexState(int userIndex, const ju
         eraseForUser(lastIntervalSyncRouteByUser);
         eraseForUser(remoteLatencyLastAppliedIntervalByUser);
         eraseForUser(remoteNtpBufferAppliedByUser);
+        eraseForUser(remoteNtpBufferEstimatedByUser);
         eraseForUser(remoteLatencyAverageByUser);
         eraseForUser(remoteLatencyFirmDelayMsByUser);
         eraseForUser(remoteAudioPlaybackBoundariesByUser);
@@ -12251,6 +12256,43 @@ void NinjamVst3AudioProcessor::resetRemoteUserIndexState(int userIndex, const ju
             remoteVideoChunkReassemblersByUser.erase(senderKey);
         if (canonicalSenderKey.isNotEmpty())
             remoteVideoChunkReassemblersByUser.erase(canonicalSenderKey);
+    }
+}
+
+void NinjamVst3AudioProcessor::restoreRemoteUserMutePreferences()
+{
+    const int numUsers = ninjamClient.GetNumUsers();
+    for (int userIndex = 0; userIndex < numUsers; ++userIndex)
+    {
+        const char* name = ninjamClient.GetUserState(userIndex, nullptr, nullptr, nullptr);
+        if (name == nullptr)
+            continue;
+
+        const juce::String shortName = makeShortUserName(juce::String::fromUTF8(name));
+        const auto preference = userMuteByName.find(shortName);
+        if (preference == userMuteByName.end())
+            continue;
+
+        const bool shouldMute = preference->second;
+        if (userIndex >= 0 && userIndex < maxRemoteChordUsers)
+            remoteOpusUserMute[(size_t)userIndex].store(shouldMute, std::memory_order_relaxed);
+
+        for (int channelIndex = 0; channelIndex < 32; ++channelIndex)
+        {
+            bool isMuted = false;
+            if (ninjamClient.GetUserChannelState(userIndex, channelIndex,
+                                                  nullptr, nullptr, nullptr,
+                                                  &isMuted, nullptr, nullptr, nullptr) == nullptr
+                || isMuted == shouldMute)
+                continue;
+
+            ninjamClient.SetUserChannelState(userIndex, channelIndex,
+                                             false, false,
+                                             false, 0.0f,
+                                             false, 0.0f,
+                                             true, shouldMute,
+                                             false, false);
+        }
     }
 }
 
@@ -12406,6 +12448,7 @@ void NinjamVst3AudioProcessor::setUserLevel(int userIndex, float volume, float p
             else
                 shortName = fullName;
             userVolumeByName[shortName] = volume;
+            userMuteByName[shortName] = isMuted;
         }
     }
     userPanOverrides[userIndex] = pan;
@@ -12657,27 +12700,22 @@ bool NinjamVst3AudioProcessor::startSessionRecording(const juce::File& outputFil
         sr = 48000.0;
 
     int numLocal = juce::jlimit(1, maxLocalChannels, numLocalChannels.load());
+    const bool recordMultitracks = sessionRecordMultitracksSetting.load(std::memory_order_relaxed);
+    sessionRecordingMultitracks.store(recordMultitracks, std::memory_order_release);
 
-    // Snapshot currently connected remote users and their channel counts
-    std::vector<int> userIds;
-    std::vector<int> channelCounts;
-    auto users = getConnectedUsers();
-    for (const auto& u : users)
-    {
-        if (u.index < 0 || u.index >= SessionRecorder::maxRemoteUsers)
-            continue;
-        int nch = 2; // default stereo for non-multichannel peers
-        if (isRemoteOpusMultichannelPeer(u.index))
-        {
-            int vcount = remoteOpusVirtualChannelCount[(size_t)u.index].load(std::memory_order_relaxed);
-            int packed = remoteOpusPackedChannelCount[(size_t)u.index].load(std::memory_order_relaxed);
-            nch = juce::jmax(1, packed > 0 ? packed : vcount);
-        }
-        userIds.push_back(u.index);
-        channelCounts.push_back(nch);
-    }
+    // Remote users get a track the first time they are heard (including people
+    // who join mid-recording), padded with silence back to the start.
+    return sessionRecorder.startRecording(outputFile, sr, numLocal, !recordMultitracks);
+}
 
-    return sessionRecorder.startRecording(outputFile, sr, numLocal, userIds, channelCounts);
+void NinjamVst3AudioProcessor::setSessionRecordMultitracks(bool shouldRecordMultitracks)
+{
+    sessionRecordMultitracksSetting.store(shouldRecordMultitracks, std::memory_order_relaxed);
+}
+
+bool NinjamVst3AudioProcessor::getSessionRecordMultitracks() const
+{
+    return sessionRecordMultitracksSetting.load(std::memory_order_relaxed);
 }
 
 bool NinjamVst3AudioProcessor::stopSessionRecording()
@@ -13222,7 +13260,7 @@ bool NinjamVst3AudioProcessor::copyRemoteUserAudioForLooper(int userIndex, int n
 
 void NinjamVst3AudioProcessor::RemoteChannelAudioTap_Callback(void* userData,
                                                               int useridx,
-                                                              const char*,
+                                                              const char* username,
                                                               int channelidx,
                                                               const float* interleaved,
                                                               int numChannels,
@@ -13281,7 +13319,7 @@ void NinjamVst3AudioProcessor::RemoteChannelAudioTap_Callback(void* userData,
     if (self->sessionRecorder.isRecording())
     {
         // Pass interleaved data directly — writeRemoteUserInterleaved handles it
-        self->sessionRecorder.writeRemoteUserInterleaved(useridx, interleaved, numChannels, numFrames);
+        self->sessionRecorder.writeRemoteUserInterleaved(username, useridx, interleaved, numChannels, numFrames);
     }
 
     // Always update the LUFS meter regardless of chord analyzer state
@@ -13339,10 +13377,47 @@ int NinjamVst3AudioProcessor::RemoteMultichannelTap_Callback(void* userData,
     // Session recorder: tap remote Opus multichannel user (pre-user-volume, decoded)
     if (self->sessionRecorder.isRecording())
     {
-        int packedCount = self->remoteOpusPackedChannelCount[(size_t)useridx].load(std::memory_order_relaxed);
-        if (packedCount <= 0)
-            packedCount = numChannels;
-        self->sessionRecorder.writeRemoteUserMultichannel(useridx, interleaved, packedCount, numFrames);
+        if (self->sessionRecordingMultitracks.load(std::memory_order_acquire))
+        {
+            int packedCount = self->remoteOpusPackedChannelCount[(size_t)useridx].load(std::memory_order_relaxed);
+            if (packedCount <= 0)
+                packedCount = numChannels;
+            self->sessionRecorder.writeRemoteUserMultichannel(username, useridx, interleaved, packedCount, numFrames);
+        }
+        else
+        {
+            // Mixdown mode: fold every lane into one stereo pair, the way the sender
+            // builds its legacy Vorbis mix (mono lanes centred, stereo lanes L/R).
+            // Their ch0 mixdown is unsubscribed for multichannel peers, so it is
+            // rebuilt here from the decoded lanes instead of costing extra bandwidth.
+            int lanes = self->remoteOpusVirtualChannelCount[(size_t)useridx].load(std::memory_order_relaxed);
+            lanes = juce::jlimit(1, maxLocalChannels, lanes);
+            float mixL[256];
+            float mixR[256];
+            int processed = 0;
+            while (processed < numFrames)
+            {
+                const int chunk = juce::jmin(256, numFrames - processed);
+                std::fill(mixL, mixL + chunk, 0.0f);
+                std::fill(mixR, mixR + chunk, 0.0f);
+                int packed = 0;
+                for (int lane = 0; lane < lanes && packed < numChannels; ++lane)
+                {
+                    const int width = juce::jlimit(1, 2, self->remoteOpusChannelWidths[(size_t)useridx][(size_t)lane].load(std::memory_order_relaxed));
+                    const bool stereoLane = width > 1 && (packed + 1) < numChannels;
+                    for (int i = 0; i < chunk; ++i)
+                    {
+                        const int base = (processed + i) * numChannels + packed;
+                        const float l = interleaved[base];
+                        mixL[i] += l;
+                        mixR[i] += stereoLane ? interleaved[base + 1] : l;
+                    }
+                    packed += width;
+                }
+                self->sessionRecorder.writeRemoteUser(username, useridx, mixL, mixR, chunk);
+                processed += chunk;
+            }
+        }
     }
 
     int virtualCount = self->remoteOpusVirtualChannelCount[(size_t)useridx].load(std::memory_order_relaxed);
@@ -13448,6 +13523,75 @@ void NinjamVst3AudioProcessor::setLocalMonitorEnabled(bool enabled)
 bool NinjamVst3AudioProcessor::isLocalMonitorEnabled() const
 {
     return localMonitorEnabled.load();
+}
+
+bool NinjamVst3AudioProcessor::isVst3HostingAvailable() const
+{
+    return isStandaloneWrapper() && vst3PluginRack.isAvailable();
+}
+
+bool NinjamVst3AudioProcessor::isVst3ScanInProgress() const
+{
+    return isVst3HostingAvailable() && vst3PluginRack.isScanning();
+}
+
+Vst3PluginRack::ScanStatus NinjamVst3AudioProcessor::getVst3ScanStatus() const
+{
+    return vst3PluginRack.getScanStatus();
+}
+
+juce::StringArray NinjamVst3AudioProcessor::getVst3PluginSearchPaths() const
+{
+    return isVst3HostingAvailable() ? vst3PluginRack.getSearchPaths() : juce::StringArray();
+}
+
+void NinjamVst3AudioProcessor::setVst3PluginSearchPaths(const juce::StringArray& paths)
+{
+    if (isVst3HostingAvailable())
+        vst3PluginRack.setSearchPaths(paths);
+}
+
+void NinjamVst3AudioProcessor::scanVst3Plugins(const juce::File& folder)
+{
+    if (isVst3HostingAvailable())
+        vst3PluginRack.scan(folder);
+}
+
+juce::Array<juce::PluginDescription> NinjamVst3AudioProcessor::getVst3PluginDescriptions() const
+{
+    return isVst3HostingAvailable() ? vst3PluginRack.getPluginDescriptions() : juce::Array<juce::PluginDescription>();
+}
+
+juce::String NinjamVst3AudioProcessor::getVst3PluginName(int slot) const
+{
+    return isVst3HostingAvailable() ? vst3PluginRack.getSlotName(slot) : juce::String();
+}
+
+bool NinjamVst3AudioProcessor::isVst3PluginLoading(int slot) const
+{
+    return isVst3HostingAvailable() && vst3PluginRack.isSlotLoading(slot);
+}
+
+juce::String NinjamVst3AudioProcessor::getVst3PluginError(int slot) const
+{
+    return isVst3HostingAvailable() ? vst3PluginRack.getSlotError(slot) : juce::String();
+}
+
+juce::AudioProcessor* NinjamVst3AudioProcessor::getVst3PluginForEditor(int slot) const
+{
+    return isVst3HostingAvailable() ? vst3PluginRack.getPluginForEditor(slot) : nullptr;
+}
+
+void NinjamVst3AudioProcessor::loadVst3Plugin(int slot, const juce::PluginDescription& description)
+{
+    if (isVst3HostingAvailable())
+        vst3PluginRack.load(slot, description);
+}
+
+void NinjamVst3AudioProcessor::unloadVst3Plugin(int slot)
+{
+    if (isVst3HostingAvailable())
+        vst3PluginRack.unload(slot);
 }
 
 void NinjamVst3AudioProcessor::setFxReverbEnabled(bool enabled)
@@ -13838,6 +13982,7 @@ void NinjamVst3AudioProcessor::setSpreadOutputsEnabled(bool shouldEnable)
     if (wasEnabled && !shouldEnable)
     {
         userOutputAssignment.clear();
+        userOutputLastSeenMs.clear();
         {
             const juce::SpinLock::ScopedLockType endpointLock(linkAudioEndpointLock);
             remoteLinkAudioOutputPairs.clear();
@@ -13861,6 +14006,172 @@ void NinjamVst3AudioProcessor::setSpreadOutputsEnabled(bool shouldEnable)
     }
 }
 
+void NinjamVst3AudioProcessor::applySpreadOutputAssignments()
+{
+    if (!spreadOutputsEnabled.load())
+        return;
+
+    // Output pair 0 (Out 1/2) carries our own local/host audio; users are spread
+    // over startPair.. (default Out 3/4 upwards), one stereo pair each.
+    const int totalOutputChannels = juce::jmax(2, getTotalNumOutputChannels());
+    const int maxOutputPairs = juce::jmin(16, totalOutputChannels / 2);
+    const int startPair = juce::jlimit(0, juce::jmax(0, maxOutputPairs - 1),
+                                       spreadOutputStartPair.load(std::memory_order_relaxed));
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+
+    std::set<int> linkPairs;
+    std::set<juce::String> linkNames;
+    {
+        const juce::SpinLock::ScopedLockType endpointLock(linkAudioEndpointLock);
+        for (const auto& kv : remoteLinkAudioOutputPairs)
+        {
+            linkNames.insert(kv.first);
+            if (kv.second >= 0)
+                linkPairs.insert(kv.second);
+        }
+    }
+
+    struct Candidate { int index; juce::String name; int pair = -1; };
+    std::vector<Candidate> connected;
+    std::set<juce::String> connectedNames;
+
+    const int numUsers = ninjamClient.GetNumUsers();
+    for (int i = 0; i < numUsers; ++i)
+    {
+        const char* rawName = ninjamClient.GetUserState(i, nullptr, nullptr, nullptr);
+        if (rawName == nullptr)
+            continue;
+        const juce::String fullName = juce::String::fromUTF8(rawName);
+        if (isKnownNinjamServerBotUser(fullName))
+            continue;
+
+        bool hasAudioChannel = false;
+        for (int ch = 0; ch < 32 && !hasAudioChannel; ++ch)
+        {
+            int channelFlags = 0;
+            const char* channelName = ninjamClient.GetUserChannelState(i, ch, nullptr, nullptr, nullptr,
+                                                                       nullptr, nullptr, nullptr, &channelFlags);
+            hasAudioChannel = channelName != nullptr && (channelFlags & kNinjamZapVideoOnlyChannelFlag) == 0;
+        }
+        if (!hasAudioChannel)
+            continue;
+
+        const juce::String shortName = makeShortUserName(fullName);
+        if (linkNames.count(shortName) != 0 || connectedNames.count(shortName) != 0)
+            continue; // Link Audio routes this user itself; duplicates share the first one's pair
+
+        connectedNames.insert(shortName);
+        connected.push_back({ i, shortName, -1 });
+    }
+
+    auto pairUsable = [&](int pair)
+    {
+        return pair >= startPair && pair < maxOutputPairs && linkPairs.count(pair) == 0;
+    };
+
+    std::set<int> takenByConnected;
+
+    // Pass 1: connected users keep the pair they already have (including a held
+    // pair they return to), unless another connected user already took it.
+    for (auto& c : connected)
+    {
+        auto it = userOutputAssignment.find(c.name);
+        if (it == userOutputAssignment.end())
+            continue;
+        const int pair = it->second;
+        if (pairUsable(pair) && takenByConnected.count(pair) == 0)
+        {
+            c.pair = pair;
+            takenByConnected.insert(pair);
+        }
+        else
+        {
+            userOutputAssignment.erase(it); // lost it while away; gets a new one below
+        }
+    }
+
+    // Pass 2: new users take the lowest pair nobody holds. Pairs of users who
+    // left are held for them; only when every pair is in use do we take back
+    // the pair of whoever left longest ago.
+    for (auto& c : connected)
+    {
+        if (c.pair >= 0)
+            continue;
+
+        std::map<int, juce::String> heldByAbsent;
+        for (const auto& kv : userOutputAssignment)
+            if (connectedNames.count(kv.first) == 0 && pairUsable(kv.second) && takenByConnected.count(kv.second) == 0)
+                heldByAbsent[kv.second] = kv.first;
+
+        int chosen = -1;
+        for (int pair = startPair; pair < maxOutputPairs; ++pair)
+        {
+            if (pairUsable(pair) && takenByConnected.count(pair) == 0 && heldByAbsent.count(pair) == 0)
+            {
+                chosen = pair;
+                break;
+            }
+        }
+
+        if (chosen < 0 && !heldByAbsent.empty())
+        {
+            double oldestSeen = std::numeric_limits<double>::max();
+            juce::String oldestName;
+            for (const auto& kv : heldByAbsent)
+            {
+                auto seenIt = userOutputLastSeenMs.find(kv.second);
+                const double seen = seenIt != userOutputLastSeenMs.end() ? seenIt->second : 0.0;
+                if (seen < oldestSeen)
+                {
+                    oldestSeen = seen;
+                    chosen = kv.first;
+                    oldestName = kv.second;
+                }
+            }
+            userOutputAssignment.erase(oldestName);
+            userOutputLastSeenMs.erase(oldestName);
+        }
+
+        if (chosen >= 0)
+        {
+            c.pair = chosen;
+            takenByConnected.insert(chosen);
+            userOutputAssignment[c.name] = chosen;
+        }
+        // else: more users than output pairs; they play on the main Out 1/2 until a pair frees up.
+    }
+
+    for (const auto& c : connected)
+    {
+        if (c.pair >= 0)
+            userOutputLastSeenMs[c.name] = nowMs;
+
+        const int desiredChannel = c.pair >= 0 ? c.pair * 2 : 0;
+        bool needsUpdate = ninjamClient.GetUserChannelOutput(c.index, 0) != desiredChannel;
+        if (c.index < maxRemoteChordUsers
+            && remoteOpusUserOutput[(size_t)c.index].load(std::memory_order_relaxed) != desiredChannel)
+            needsUpdate = true;
+        if (!needsUpdate)
+        {
+            // Lanes beyond ch0 (multichannel peers, extra channels) must follow too.
+            for (int ch = 1; ch < 32 && !needsUpdate; ++ch)
+                if (ninjamClient.GetUserChannelState(c.index, ch) != nullptr
+                    && !isNinjamRemoteChannelVideoOnly(c.index, ch)
+                    && ninjamClient.GetUserChannelOutput(c.index, ch) != desiredChannel)
+                    needsUpdate = true;
+        }
+        if (!needsUpdate)
+            continue;
+
+        if (c.index < maxRemoteChordUsers)
+            remoteOpusUserOutput[(size_t)c.index].store(desiredChannel, std::memory_order_relaxed);
+        for (int ch = 0; ch < 32; ++ch)
+            if (!isNinjamRemoteChannelVideoOnly(c.index, ch))
+                ninjamClient.SetUserChannelState(c.index, ch, false, false, false, 0, false, 0,
+                                                 false, false, false, false, true, desiredChannel);
+    }
+}
+
 bool NinjamVst3AudioProcessor::isSpreadOutputsEnabled() const
 {
     return spreadOutputsEnabled.load();
@@ -13868,8 +14179,12 @@ bool NinjamVst3AudioProcessor::isSpreadOutputsEnabled() const
 
 void NinjamVst3AudioProcessor::setSpreadOutputStartPair(int pair)
 {
-    spreadOutputStartPair.store(juce::jlimit(0, 15, pair), std::memory_order_relaxed);
+    const int clamped = juce::jlimit(0, 15, pair);
+    if (spreadOutputStartPair.exchange(clamped, std::memory_order_relaxed) == clamped)
+        return;
     userOutputAssignment.clear();
+    userOutputLastSeenMs.clear();
+    lastSpreadOutputApplyMs = 0.0; // re-spread on the next timer tick
 }
 
 int NinjamVst3AudioProcessor::getSpreadOutputStartPair() const
@@ -13902,6 +14217,36 @@ bool NinjamVst3AudioProcessor::isShowSystemChatLogsEnabled() const
 bool NinjamVst3AudioProcessor::isNtpSynced() const
 {
     return ntpSynced.load(std::memory_order_acquire);
+}
+
+void NinjamVst3AudioProcessor::beginNtpSyncAttempt(bool announceResult)
+{
+    // Replaces any finished future. A previous attempt still running blocks
+    // only for the microseconds it needs to return, because the in-progress
+    // flag is cleared as the lambda's final statement.
+    if (ntpSyncInProgress.exchange(true, std::memory_order_acq_rel))
+        return;
+    lastNtpSyncAttemptMs = juce::Time::getMillisecondCounterHiRes();
+    const bool isRetry = ++ntpSyncAttemptCount > 1;
+    ntpSyncFuture = std::async(std::launch::async, [this, announceResult, isRetry]() {
+        if (ntpClient.sync())
+        {
+            ntpOffsetMs.store(ntpClient.getOffsetMs(), std::memory_order_release);
+            ntpSynced.store(true, std::memory_order_release);
+            if (announceResult || isRetry)
+                addSystemChatLine(juce::String(isRetry ? "NTP clock sync recovered" : "NTP clock sync complete")
+                                  + " (offset " + juce::String(ntpClient.getOffsetMs(), 1) + "ms, "
+                                  + juce::String(ntpClient.getRespondedServerCount())
+                                  + " servers).");
+        }
+        else
+        {
+            ntpSynced.store(false, std::memory_order_release);
+            if (announceResult)
+                addSystemChatLine("NTP clock sync failed - VDO sync will not be available.");
+        }
+        ntpSyncInProgress.store(false, std::memory_order_release);
+    });
 }
 
 bool NinjamVst3AudioProcessor::isNtpSyncInProgress() const
@@ -14567,6 +14912,8 @@ void NinjamVst3AudioProcessor::prepareToPlay (double sampleRate, int samplesPerB
     samplePadTransportInterval = 0;
     processingSampleRate = sampleRate > 1.0 ? sampleRate : 44100.0;
     lastBlockSize = juce::jmax(1, samplesPerBlock);
+    vst3PluginRack.prepare(sampleRate, samplesPerBlock);
+    setLatencySamples(reportedOutputLatencySamples);
     masterLufsMeter.prepare(processingSampleRate);
     masterLufsMeterR.prepare(processingSampleRate);
     for (auto& m : userLufsMeters)
@@ -14716,6 +15063,7 @@ void NinjamVst3AudioProcessor::releaseResources()
 
     if (autoTuneProcessor)
         autoTuneProcessor->release();
+    vst3PluginRack.release();
 }
 
 bool NinjamVst3AudioProcessor::loadSamplePad(int padIndex, const juce::File& file)
@@ -19043,6 +19391,7 @@ void NinjamVst3AudioProcessor::processSyncSignal(const juce::String& sender, con
                                 erasePeerState(lastAnnouncedRemoteIntervalByUser);
                                 erasePeerState(remoteLatencyLastAppliedIntervalByUser);
                                 erasePeerState(remoteNtpBufferAppliedByUser);
+                                erasePeerState(remoteNtpBufferEstimatedByUser);
                                 erasePeerState(remoteLatencyAverageByUser);
                                 erasePeerState(remoteLatencyFirmDelayMsByUser);
                                 erasePeerState(remoteAudioPlaybackBoundariesByUser);
@@ -19802,6 +20151,7 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
 
     bool samplePadsActiveThisBlock = false;
     bool fedChordAnalyzer = false;
+    bool vst3RackActiveThisBlock = false;
     float globalLocalMax = 0.0f;
     float globalLocalMaxL = 0.0f;
     float globalLocalMaxR = 0.0f;
@@ -19912,6 +20262,19 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
                 for (int i = 0; i < numSamples; ++i)
                     local[i] += 0.5f * (padL[i] + padR[i]);
             }
+        }
+
+        if (ch == 0 && isVst3HostingAvailable())
+        {
+            const int vstLeftSource = monitorSourceLeft[0];
+            const int vstRightSource = monitorSourceRight[0];
+            const float* vstLeft = vstLeftSource >= 0 && vstLeftSource < totalAvailableInputChannels
+                ? tempInputBuffer.getReadPointer(vstLeftSource) : nullptr;
+            const float* vstRight = vstRightSource >= 0 && vstRightSource < totalAvailableInputChannels
+                ? tempInputBuffer.getReadPointer(vstRightSource) : vstLeft;
+            vst3RackActiveThisBlock = vst3PluginRack.process(localChannelBuffer.getWritePointer(0), numSamples,
+                                                              midiMessages, vstLeft, vstRight,
+                                                              localChannelGains[0].load(std::memory_order_relaxed));
         }
 
         if (ch == 0 && chordAnalyzer && isChordDetectionEnabled())
@@ -20068,8 +20431,9 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
     localPeakL.store(globalLocalMaxL);
     localPeakR.store(globalLocalMaxR);
 
-    // Session recorder: tap local channels (post-gain, post-AutoTune)
-    if (sessionRecorder.isRecording())
+    // Session recorder: tap local channels (post-gain, post-AutoTune).
+    // In mixdown mode the stereo transmit mix is tapped further down instead.
+    if (sessionRecorder.isRecording() && sessionRecordingMultitracks.load(std::memory_order_acquire))
     {
         for (int ch = 0; ch < actualLocal; ++ch)
             sessionRecorder.writeLocalChannel(ch, localChannelBuffer.getReadPointer(ch), numSamples);
@@ -20330,6 +20694,12 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
             else
                 localOpusPackedBuffer.copyFrom(packedIndex + 1, 0, localOpusPackedBuffer, packedIndex, 0, numSamples);
 
+            if (ch == 0 && vst3RackActiveThisBlock)
+            {
+                const auto& rackOutput = vst3PluginRack.getOutputBuffer();
+                localOpusPackedBuffer.copyFrom(packedIndex, 0, rackOutput, 0, 0, numSamples);
+                localOpusPackedBuffer.copyFrom(packedIndex + 1, 0, rackOutput, 1, 0, numSamples);
+            }
             packedIndex += 2;
         }
     }
@@ -20365,7 +20735,13 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
             else if (sourceLeft >= 0 && sourceLeft < totalAvailableInputChannels)
                 localMixBuffer.copyFrom(1, 0, tempInputBuffer, sourceLeft, 0, numSamples);
 
-            if (gain != 1.0f)
+            if (vst3RackActiveThisBlock)
+            {
+                const auto& rackOutput = vst3PluginRack.getOutputBuffer();
+                localMixBuffer.copyFrom(0, 0, rackOutput, 0, 0, numSamples);
+                localMixBuffer.copyFrom(1, 0, rackOutput, 1, 0, numSamples);
+            }
+            else if (gain != 1.0f)
                 localMixBuffer.applyGain(gain);
 
             if (fxSendActive)
@@ -20383,6 +20759,15 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
             inputs[0] = localChannelBuffer.getWritePointer(0);
             actualInputChannels = 1;
         }
+    }
+
+    // Session recorder (mixdown mode): record our channel-0 mix, i.e. exactly what
+    // vanilla NINJAM clients receive from us (stereo mix, or the folded mono input).
+    if (sessionRecorder.isRecording() && !sessionRecordingMultitracks.load(std::memory_order_acquire)
+        && actualInputChannels > 0 && inputs[0] != nullptr)
+    {
+        const float* mixRight = (actualInputChannels > 1 && inputs[1] != nullptr) ? inputs[1] : inputs[0];
+        sessionRecorder.writeLocalMix(inputs[0], mixRight, numSamples);
     }
 
     if (voiceChatMode && actualInputChannels < (int)std::size(inputs))
@@ -20554,10 +20939,11 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
     remoteOpusMixOutputs = outputs;
     remoteOpusMixOutputChannels = actualOutputChannels;
     remoteOpusSoloActiveThisBlock = false;
+    // Match NJClient: soloing any remote user (multitrack or not) mutes the
+    // non-solo'd ones. Slots without a connected user are kept un-solo'd.
     for (int i = 0; i < maxRemoteChordUsers; ++i)
     {
-        if (remoteOpusPeerActive[(size_t)i].load(std::memory_order_relaxed)
-            && remoteOpusUserSolo[(size_t)i].load(std::memory_order_relaxed))
+        if (remoteOpusUserSolo[(size_t)i].load(std::memory_order_relaxed))
         {
             remoteOpusSoloActiveThisBlock = true;
             break;
@@ -20691,6 +21077,18 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
                 const int outRight = outLeft + 1;
                 if (outChans <= 0)
                     break;
+                if (ch == 0 && vst3RackActiveThisBlock)
+                {
+                    const auto& rackOutput = vst3PluginRack.getOutputBuffer();
+                    if (outLeft < outChans)
+                        mainBus.addFrom(outLeft, 0, rackOutput, 0, 0, numSamples);
+                    if (outRight < outChans)
+                        mainBus.addFrom(outRight, 0, rackOutput, 1, 0, numSamples);
+                    else if (outLeft == 0 && outChans == 1)
+                        mainBus.addFrom(0, 0, localChannelBuffer, 0, 0, numSamples);
+                    continue;
+                }
+
                 const int sourceLeft = monitorSourceLeft[(size_t)ch];
                 const int sourceRight = monitorSourceRight[(size_t)ch];
                 const float gain = localChannelGains[(size_t)ch].load();
@@ -20743,8 +21141,11 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
         const float sampleMonitorGain = localChannelGains[0].load(std::memory_order_relaxed);
         if (outChans >= 2)
         {
-            mainBus.addFrom(0, 0, samplePadsRenderBuffer, 0, 0, numSamples, sampleMonitorGain);
-            mainBus.addFrom(1, 0, samplePadsRenderBuffer, 1, 0, numSamples, sampleMonitorGain);
+            if (!vst3RackActiveThisBlock)
+            {
+                mainBus.addFrom(0, 0, samplePadsRenderBuffer, 0, 0, numSamples, sampleMonitorGain);
+                mainBus.addFrom(1, 0, samplePadsRenderBuffer, 1, 0, numSamples, sampleMonitorGain);
+            }
             mainBus.addFrom(0, 0, samplePadsMonitorRenderBuffer, 0, 0, numSamples, sampleMonitorGain);
             mainBus.addFrom(1, 0, samplePadsMonitorRenderBuffer, 1, 0, numSamples, sampleMonitorGain);
         }
@@ -20872,6 +21273,9 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
         else if (mainChans == 1)
             sessionRecorder.writeMasterBlock(mainBus.getReadPointer(0), mainBus.getReadPointer(0), numSamples);
     }
+
+    // Every recorded track is aligned to this per-block timeline.
+    sessionRecorder.advanceTimeline(numSamples);
 
     if (numOutputBusesOut > 0)
     {
@@ -22292,6 +22696,8 @@ void NinjamVst3AudioProcessor::getStateInformation (juce::MemoryBlock& destData)
             state.setProperty("localChannelName" + juce::String(channel), localChannelNames[channel], nullptr);
     }
 
+    if (isVst3HostingAvailable())
+        vst3PluginRack.writeState(state);
     if (auto xml = state.createXml())
         copyXmlToBinary(*xml, destData);
 }
@@ -22317,6 +22723,8 @@ void NinjamVst3AudioProcessor::setStateInformation (const void* data, int sizeIn
     if (!state.isValid())
         return;
 
+    if (isVst3HostingAvailable())
+        vst3PluginRack.restoreState(state);
     setMidiRelayTarget(state.getProperty("midiRelayTarget", "*").toString());
     setMidiLearnStateJson(state.getProperty("midiLearnStateJson", "").toString());
     setOscLearnStateJson(state.getProperty("oscLearnStateJson", "").toString());
@@ -22421,7 +22829,7 @@ void NinjamVst3AudioProcessor::setStateInformation (const void* data, int sizeIn
 
     logNinjamStartupTiming("state.samplePads");
     for (int channel = 0; channel < maxLocalChannels; ++channel)
-        setLocalChannelInput(channel, (int)state.getProperty("localInput" + juce::String(channel), -1));
+        setLocalChannelInput(channel, (int)state.getProperty("localInput" + juce::String(channel), channel));
     setVoiceChannelInput((int)state.getProperty("voiceInput", 0));
     setVoiceChannelGain(juce::jlimit(0.0f, 2.0f, (float)(double)state.getProperty("voiceGain", 1.0)));
     setAutoTuneEnabled((bool)state.getProperty("autoTuneEnabled", false));
@@ -22584,7 +22992,7 @@ int NinjamVst3AudioProcessor::applyRemoteLatencyMeasurementLocked(const juce::St
 
 void NinjamVst3AudioProcessor::applyRemoteLatencyMeasurement(
     const juce::String& senderKey, const PendingRemoteIntervalStart& pending,
-    double playbackNtpMs, double measuredAtMs, int elapsedMs)
+    double playbackNtpMs, double measuredAtMs, int elapsedMs, bool authoritative)
 {
     if (senderKey.isEmpty())
         return;
@@ -22624,13 +23032,23 @@ void NinjamVst3AudioProcessor::applyRemoteLatencyMeasurement(
     if (remoteNtpBufferAppliedByUser.count(senderKey) != 0
         || (canonicalSenderKey.isNotEmpty() && remoteNtpBufferAppliedByUser.count(canonicalSenderKey) != 0))
         return;
+    if (!authoritative)
+    {
+        // Estimates never block a later GUID-exact measurement, and are
+        // applied at most once per timing epoch per peer.
+        if (remoteNtpBufferEstimatedByUser.count(senderKey) != 0
+            || (canonicalSenderKey.isNotEmpty()
+                && remoteNtpBufferEstimatedByUser.count(canonicalSenderKey) != 0))
+            return;
+    }
     if (!pending.ntpSynced && !isFirstAppliedDelay)
         return;
     if (pending.ntpSynced)
     {
-        remoteNtpBufferAppliedByUser[senderKey] = true;
+        auto& appliedByUser = authoritative ? remoteNtpBufferAppliedByUser : remoteNtpBufferEstimatedByUser;
+        appliedByUser[senderKey] = true;
         if (canonicalSenderKey.isNotEmpty())
-            remoteNtpBufferAppliedByUser[canonicalSenderKey] = true;
+            appliedByUser[canonicalSenderKey] = true;
     }
 
     remoteLatencyFirmDelayMsByUser[senderKey] = correctedDelayMs;
@@ -22646,10 +23064,19 @@ void NinjamVst3AudioProcessor::applyRemoteLatencyMeasurement(
     njplus_debug_log("SYNCAPPLY_NTP sender=%s srcInt=%d ntpBuffer=%d localNtp=%.1f remoteNtp=%.1f",
                      senderKey.toRawUTF8(), sourceInterval, correctedDelayMs,
                      playbackNtpMs, pending.ntpBpi1TimeMs);
-    setIntervalSyncStatusText("Buffer " + senderKey + " " + juce::String(correctedDelayMs)
-                              + (pending.ntpSynced ? "ms (NTP)" : "ms (interval)"));
-    addSystemChatLine(juce::String(pending.ntpSynced ? "NTP sync buffer for " : "Sync buffer for ") + senderKey + " set to "
-                      + juce::String(correctedDelayMs) + " ms.");
+    if (pending.ntpSynced && !authoritative)
+    {
+        setIntervalSyncStatusText("Buffer " + senderKey + " " + juce::String(correctedDelayMs) + "ms (NTP est.)");
+        addSystemChatLine("Estimated NTP sync buffer for " + senderKey + " set to "
+                          + juce::String(correctedDelayMs) + " ms (updates to exact when their audio is heard).");
+    }
+    else
+    {
+        setIntervalSyncStatusText("Buffer " + senderKey + " " + juce::String(correctedDelayMs)
+                                  + (pending.ntpSynced ? "ms (NTP)" : "ms (interval)"));
+        addSystemChatLine(juce::String(pending.ntpSynced ? "NTP sync buffer for " : "Sync buffer for ") + senderKey + " set to "
+                          + juce::String(correctedDelayMs) + " ms.");
+    }
 
     if (vdoVideoSyncEnabled.load(std::memory_order_relaxed) && videoHelperRunning.load())
     {
@@ -22747,15 +23174,57 @@ void NinjamVst3AudioProcessor::processPendingRemoteAudioPlaybackBoundaries(doubl
         long long playbackSampleCount = -1;
         double playbackNtpMs = 0.0;
     };
+    struct EstimatedMarker
+    {
+        juce::String senderKey;
+        PendingRemoteIntervalStart pending;
+        double predictedPlaybackNtpMs = 0.0;
+    };
+    std::vector<EstimatedMarker> estimatedMarkers;
     std::vector<MatchedMarker> matchedMarkers;
     {
         const juce::ScopedLock lock(intervalSyncAnnouncementLock);
+        const double gridIntervalMs = (60.0 / getBPM()) * (double)juce::jmax(1, getBPI()) * 1000.0;
+        const double anchorNtpMs = remoteAudioPlaybackBoundaryNtpMs.load(std::memory_order_acquire);
+        // NTP timestamps are wall-clock; the hi-res counter is not comparable
+        // to them, so build the matching "now" in NTP time for freshness checks.
+        const double ntpNowMs = ntpSynced.load(std::memory_order_acquire)
+            ? (double)juce::Time::currentTimeMillis() + ntpOffsetMs.load(std::memory_order_acquire) : 0.0;
         for (auto pendingIt = pendingRemoteIntervalStartsByUser.begin();
              pendingIt != pendingRemoteIntervalStartsByUser.end();)
         {
             const auto& pending = pendingIt->second;
             if (pending.audioGuidHex.isEmpty())
             {
+                // Silent camera peers never produce an audio GUID, so the
+                // exact GUID-matched measurement can never run for them.
+                // For NTP-synced tags, estimate the playback boundary from
+                // our local interval grid: their interval-N audio would
+                // start playing at the local boundary nearest their
+                // interval end. A later GUID-exact measurement overrides
+                // the estimate. Legacy (non-NTP) tags keep the beat path.
+                if (pending.ntpSynced && pending.ntpBpi1TimeMs > 0.0
+                    && gridIntervalMs > 1.0 && anchorNtpMs > 0.0 && ntpNowMs > 0.0)
+                {
+                    const double expectedStartNtpMs = pending.ntpBpi1TimeMs + gridIntervalMs;
+                    const long long gridSteps = (long long) std::llround(
+                        (expectedStartNtpMs - anchorNtpMs) / gridIntervalMs);
+                    const double predictedNtpMs = anchorNtpMs + (double)gridSteps * gridIntervalMs;
+                    const double estimatedBufferMs = predictedNtpMs - pending.ntpBpi1TimeMs;
+                    if (estimatedBufferMs >= gridIntervalMs * 0.5
+                        && estimatedBufferMs <= gridIntervalMs * 1.5
+                        && std::abs(ntpNowMs - predictedNtpMs) <= gridIntervalMs)
+                    {
+                        EstimatedMarker marker;
+                        marker.senderKey = pending.senderKey.isNotEmpty()
+                            ? pending.senderKey : pendingIt->first.upToFirstOccurrenceOf(":", false, false);
+                        marker.pending = pending;
+                        marker.predictedPlaybackNtpMs = predictedNtpMs;
+                        estimatedMarkers.push_back(std::move(marker));
+                    }
+                    pendingIt = pendingRemoteIntervalStartsByUser.erase(pendingIt);
+                    continue;
+                }
                 ++pendingIt;
                 continue;
             }
@@ -22801,6 +23270,9 @@ void NinjamVst3AudioProcessor::processPendingRemoteAudioPlaybackBoundaries(doubl
     }
 
     const double sampleRate = juce::jmax(1.0, getSampleRate());
+    for (const auto& marker : estimatedMarkers)
+        applyRemoteLatencyMeasurement(marker.senderKey, marker.pending,
+                                      marker.predictedPlaybackNtpMs, nowMs, -1, false);
     for (const auto& matched : matchedMarkers)
     {
         if (matched.pending.ntpSynced)
@@ -23066,6 +23538,19 @@ void NinjamVst3AudioProcessor::processPendingIntervalSyncMarkers(int localMarker
 void NinjamVst3AudioProcessor::timerCallback()
 {
     processPendingMediaItems();
+    vst3PluginRack.collectRetired();
+    setLatencySamples(reportedOutputLatencySamples);
+
+    // Retry NTP clock sync periodically while it remains unsynced. The
+    // initial attempt runs at startup and on connect; without this retry a
+    // transient failure would disable VDO sync until the next reconnect.
+    if (!ntpSynced.load(std::memory_order_acquire)
+        && !ntpSyncInProgress.load(std::memory_order_acquire))
+    {
+        const double ntpRetryNowMs = juce::Time::getMillisecondCounterHiRes();
+        if (lastNtpSyncAttemptMs <= 0.0 || (ntpRetryNowMs - lastNtpSyncAttemptMs) >= 30000.0)
+            beginNtpSyncAttempt(false);
+    }
 
     const double timerStartMs = juce::Time::getMillisecondCounterHiRes();
     juce::String intervalPerfDetails;
@@ -23088,6 +23573,7 @@ void NinjamVst3AudioProcessor::timerCallback()
     const int maxRunIterations = budgetNinjamRun ? ninjamRunMaxIterationsPerTimer
                                                   : ninjamRunDefaultMaxIterationsPerTimer;
     double stepStartMs = juce::Time::getMillisecondCounterHiRes();
+    bool remoteUsersChanged = false;
     {
         const juce::ScopedLock clientLock(ninjamClientLock);
         bool wantsSleep = false;
@@ -23101,6 +23587,8 @@ void NinjamVst3AudioProcessor::timerCallback()
                && (!budgetNinjamRun
                    || (juce::Time::getMillisecondCounterHiRes() - stepStartMs) < ninjamRunBudgetMs));
 
+        remoteUsersChanged = ninjamClient.HasUserInfoChanged() != 0;
+
         int cachePos = 0, cacheLen = 0;
         ninjamClient.GetPosition(&cachePos, &cacheLen);
         cachedNinjamTransportPos.store(cachePos, std::memory_order_relaxed);
@@ -23111,6 +23599,24 @@ void NinjamVst3AudioProcessor::timerCallback()
                                                  std::memory_order_release);
     }
     noteSlowIntervalStep("clientRun", juce::Time::getMillisecondCounterHiRes() - stepStartMs);
+    if (remoteUsersChanged)
+    {
+        restoreRemoteUserMutePreferences();
+        // Re-map per-person state to the new slots right away (the editor may be
+        // closed), so the audio thread's per-slot mute/solo/output stay correct.
+        (void)getConnectedUsers();
+    }
+    if (spreadOutputsEnabled.load(std::memory_order_relaxed))
+    {
+        // Runs here (not only from the editor) so routing follows joins/leaves
+        // even while the plugin window is closed.
+        const double spreadNowMs = juce::Time::getMillisecondCounterHiRes();
+        if (remoteUsersChanged || spreadNowMs - lastSpreadOutputApplyMs >= 250.0)
+        {
+            lastSpreadOutputApplyMs = spreadNowMs;
+            applySpreadOutputAssignments();
+        }
+    }
     updateMasterChordTimeline();
 
     // Check for deferred playback speed changes that were applied at a loop boundary
@@ -23345,29 +23851,10 @@ void NinjamVst3AudioProcessor::timerCallback()
             lastIntervalSyncFallbackSubscriptionMs = 0.0;
             lastNinjamPlusControlSubscriptionMs = 0.0;
             resetIntervalSyncTimingCache();
-            // Start NTP sync in background so we have an accurate clock for
-            // VDO buffer sync and the Online Clock display. This runs once
-            // on connecting to the NINJAM server.
-            {
-                ntpSyncInProgress.store(true, std::memory_order_release);
-                ntpSyncFuture = std::async(std::launch::async, [this]() {
-                    if (ntpClient.sync())
-                    {
-                        ntpOffsetMs.store(ntpClient.getOffsetMs(), std::memory_order_release);
-                        ntpSynced.store(true, std::memory_order_release);
-                        addSystemChatLine("NTP clock sync complete (offset "
-                                          + juce::String(ntpClient.getOffsetMs(), 1) + "ms, "
-                                          + juce::String(ntpClient.getRespondedServerCount())
-                                          + " servers).");
-                    }
-                    else
-                    {
-                        ntpSynced.store(false, std::memory_order_release);
-                        addSystemChatLine("NTP clock sync failed - VDO sync will not be available.");
-                    }
-                    ntpSyncInProgress.store(false, std::memory_order_release);
-                });
-            }
+    // Start NTP sync in background so we have an accurate clock for
+    // VDO buffer sync and the Online Clock display. This runs once
+    // on connecting to the NINJAM server.
+    beginNtpSyncAttempt(true);
             {
                 const juce::ScopedLock lock(intervalSyncAnnouncementLock);
                 localIntervalSyncSessionId = juce::Uuid().toString();

@@ -178,6 +178,8 @@ set(WDL_ROOT "${NINJAM_ROOT}/WDL")
 target_sources(NINJAM_VST3 PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginProcessor.h
+    Source/Vst3PluginRack.cpp
+    Source/Vst3PluginRack.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
     Source/SolititoChordModel.cpp
@@ -398,6 +400,7 @@ target_compile_definitions(NINJAM_VST3 PRIVATE
     _CRT_SECURE_NO_WARNINGS
     _WINSOCK_DEPRECATED_NO_WARNINGS
     JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_PLUGINHOST_VST3=1
     $<$<BOOL:${NINJAMPLUS_BUILD_INTEGRATION_TESTS}>:NINJAMPLUS_ENABLE_INTEGRATION_TESTS=1>
     $<$<BOOL:${WIN32}>:JUCE_ASIO=1>
 )
