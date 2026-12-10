@@ -419,7 +419,7 @@ jobs:
     name: macOS (Standalone, AU, VST3)
     if: github.repository == 'steveseguin/NinjamPlus' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: tests
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_type == 'tag' && github.ref_name || format('v0.9.{0}.{1}', github.run_number, github.run_attempt) }}
     steps:
