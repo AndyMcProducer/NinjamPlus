@@ -33,7 +33,7 @@ jobs:
   tests:
     name: Functional tests
     if: github.repository == 'steveseguin/NinjamPlus' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -279,7 +279,7 @@ jobs:
     name: Linux (Standalone, VST3, LV2)
     if: github.repository == 'steveseguin/NinjamPlus' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_type == 'tag' && github.ref_name || format('v0.9.{0}.{1}', github.run_number, github.run_attempt) }}
     steps:
@@ -681,7 +681,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.repository == 'steveseguin/NinjamPlus' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [windows, linux, mac]
     steps:
       - name: Download Windows artifacts
