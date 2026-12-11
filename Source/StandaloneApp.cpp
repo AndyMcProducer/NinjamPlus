@@ -13,6 +13,70 @@ class NinjamStandalonePluginHolder : public StandalonePluginHolder
 {
 public:
     using StandalonePluginHolder::StandalonePluginHolder;
+
+    void createPlugin() override
+    {
+        StandalonePluginHolder::createPlugin();
+        removeAuxiliaryBuses();
+    }
+
+    // The stock standalone player only negotiates a single main bus, and its
+    // findMostSuitableLayout() checks candidates against the processor's full bus
+    // layout. This processor advertises 16 buses for host use, so those single-bus
+    // candidates never match and the main bus stays stereo no matter how many
+    // outputs the device has. Keeping one bus per direction in standalone lets the
+    // player apply the real device channel count, and it keeps working when the
+    // device is reopened with a different number of active channels.
+    void configureStandaloneDeviceChannels()
+    {
+        if (processor == nullptr)
+            return;
+
+        stopPlaying();
+        removeAuxiliaryBuses();
+        applyDeviceChannelLayouts();
+        startPlaying();
+    }
+
+private:
+    void removeAuxiliaryBuses()
+    {
+        if (processor == nullptr)
+            return;
+
+        while (processor->getBusCount (true) > 1)
+            if (! processor->removeBus (true))
+                break;
+
+        while (processor->getBusCount (false) > 1)
+            if (! processor->removeBus (false))
+                break;
+    }
+
+    void applyDeviceChannelLayouts()
+    {
+        if (processor == nullptr)
+            return;
+
+        auto* device = deviceManager.getCurrentAudioDevice();
+
+        if (device == nullptr)
+            return;
+
+        const int numInputs  = device->getActiveInputChannels().countNumberOfSetBits();
+        const int numOutputs = device->getActiveOutputChannels().countNumberOfSetBits();
+
+        if (numInputs > 0)
+            processor->setChannelLayoutOfBus (true, 0,
+                AudioChannelSet::canonicalChannelSet (numInputs));
+
+        // Routing is stereo-pair based, so never ask for half a pair.
+        const int evenOutputs = numOutputs - (numOutputs % 2);
+
+        if (evenOutputs > 0)
+            processor->setChannelLayoutOfBus (false, 0,
+                AudioChannelSet::canonicalChannelSet (evenOutputs));
+    }
 };
 
 class NinjamAudioSettingsComponent : public Component
@@ -203,6 +267,7 @@ public:
                                                                            preferredSetupOptions,
                                                                            constrainToConfiguration,
                                                                            autoOpenMidiDevices);
+            pluginHolder->configureStandaloneDeviceChannels();
         }
 
        #if JUCE_IOS || JUCE_ANDROID
@@ -325,11 +390,17 @@ public:
         int maxNumInputs = jmax (0, pluginHolder->getNumInputChannels());
         int maxNumOutputs = jmax (0, pluginHolder->getNumOutputChannels());
 
-        if (auto* bus = pluginHolder->processor->getBus (true, 0))
-            maxNumInputs = jmax (0, bus->getDefaultLayout().size());
+        if (auto* processor = pluginHolder->processor.get())
+        {
+            if (auto* bus = processor->getBus (true, 0))
+                maxNumInputs = jmax (0, bus->getDefaultLayout().size());
 
-        if (auto* bus = pluginHolder->processor->getBus (false, 0))
-            maxNumOutputs = jmax (0, bus->getDefaultLayout().size());
+            // Standalone keeps a single bus per direction and moves every hardware
+            // channel onto it, so expose the full supported range here. Without
+            // this the selector caps the device at a single stereo output.
+            maxNumOutputs = jmax (maxNumOutputs,
+                                  NinjamVst3AudioProcessor::maxAudioOutputBuses * 2);
+        }
 
         auto content = std::make_unique<NinjamAudioSettingsComponent> (*pluginHolder,
                                                                        pluginHolder->deviceManager,

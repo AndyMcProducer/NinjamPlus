@@ -18647,15 +18647,37 @@ float NinjamVst3AudioProcessor::getSamplePadFxSendAmount(SamplePadFxType type) c
 
 bool NinjamVst3AudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
-        return false;
+    const auto mainOut = layouts.getMainOutputChannelSet();
+    const auto mainIn  = layouts.getMainInputChannelSet();
 
-    auto mainIn = layouts.getMainInputChannelSet();
     if (mainIn.isDisabled())
         return false;
-    if (mainIn != juce::AudioChannelSet::stereo()
-        && mainIn != juce::AudioChannelSet::mono())
-        return false;
+
+    if (isStandaloneWrapper())
+    {
+        // The standalone wrapper has no host to enable auxiliary buses, so the main
+        // bus carries every channel of the audio device instead. Allow the whole
+        // range there (outputs must stay on whole stereo pairs) while plugin
+        // wrappers keep the strict stereo-main-bus contract below.
+        const int numOutChannels = mainOut.size();
+        const int numInChannels  = mainIn.size();
+
+        if (numOutChannels < 2 || numOutChannels > maxAudioOutputBuses * 2
+            || (numOutChannels % 2) != 0)
+            return false;
+
+        if (numInChannels < 1 || numInChannels > maxAudioInputBuses * 2)
+            return false;
+    }
+    else
+    {
+        if (mainOut != juce::AudioChannelSet::stereo())
+            return false;
+
+        if (mainIn != juce::AudioChannelSet::stereo()
+            && mainIn != juce::AudioChannelSet::mono())
+            return false;
+    }
 
     for (int i = 1; i < layouts.inputBuses.size(); ++i)
     {
