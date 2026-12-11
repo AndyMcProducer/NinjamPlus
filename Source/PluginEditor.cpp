@@ -8518,9 +8518,12 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
 
     addAndMakeVisible(backgroundComponent);
 
+    // The "Server:" label is gone; the Servers button sits first and the field
+    // shows a placeholder instead.
     serverLabel.setJustificationType(juce::Justification::centredRight);
-    addAndMakeVisible(serverLabel);
+    addChildComponent(serverLabel);
     serverField.setText("");
+    serverField.setTextToShowWhenEmpty("Enter server", juce::Colours::grey);
     serverField.setIndents(4, 8);
     serverField.onTextChange = [this] { markPersistentSettingsDirty(); };
     serverField.onReturnKey = [this] { connectClicked(); };
@@ -8683,12 +8686,15 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     };
     updateAutoLevelButtonColor();
 
-    addAndMakeVisible(metronomeLabel);
+    addChildComponent(metronomeLabel); // label removed from the layout; controls are self-explanatory
     addAndMakeVisible(metronomeSlider);
     metronomeSlider.setRange(0.0, 1.0);
     metronomeSlider.setValue(0.5);
     metronomeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     metronomeSlider.setTooltip("Metronome Volume");
+    // Filled (left) part light, unfilled (right) part dark.
+    metronomeSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xff6cc0ea));
+    metronomeSlider.setColour(juce::Slider::backgroundColourId, juce::Colour(0xff15191c));
     metronomeSlider.onValueChange = [this] { metronomeChanged(); };
 
     addAndMakeVisible(metronomeMuteButton);
@@ -8729,6 +8735,9 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     fxButton.onClick = [this] { showFxMenu(); };
     updateFxButtonLabel();
     addAndMakeVisible(optionsButton);
+    optionsButton.getProperties().set("iconGlyph", "cog");
+    optionsButton.setLookAndFeel(&iconGlyphLookAndFeel);
+    optionsButton.setTooltip("Options");
     optionsButton.onClick = [this] { showOptionsMenu(); };
 
     addAndMakeVisible(aboutButton);
@@ -8849,7 +8858,9 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
 
     addAndMakeVisible(usersPopoutButton);
     usersPopoutButton.setButtonText("Popout");
-    usersPopoutButton.setTooltip("Open remote users in a separate floating window");
+    usersPopoutButton.setTooltip("Pop the remote users out into a separate window (click again to dock)");
+    usersPopoutButton.getProperties().set("iconGlyph", "popout");
+    usersPopoutButton.setLookAndFeel(&iconGlyphLookAndFeel);
     usersPopoutButton.onClick = [this] { usersPopoutClicked(); };
 
     addAndMakeVisible(maxChannelsLabel);
@@ -9710,6 +9721,8 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
     chatButton.setLookAndFeel(nullptr);
     samplePadsButton.setLookAndFeel(nullptr);
     metronomeMuteButton.setLookAndFeel(nullptr);
+    optionsButton.setLookAndFeel(nullptr);
+    usersPopoutButton.setLookAndFeel(nullptr);
     juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
 }
 
@@ -10016,8 +10029,13 @@ void NinjamVst3AudioProcessorEditor::resized()
     area.removeFromBottom(10);
 
     auto topRow = area.removeFromTop(30);
-    // Right side of top row: online clock, record controls, texture / video-bg
-    onlineClockLabel.setBounds(topRow.removeFromRight(180));
+    // Right side of top row (right to left): ?, options cog, online clock,
+    // texture / video-bg, record controls
+    aboutButton.setBounds(topRow.removeFromRight(28));
+    topRow.removeFromRight(4);
+    optionsButton.setBounds(topRow.removeFromRight(32));
+    topRow.removeFromRight(6);
+    onlineClockLabel.setBounds(topRow.removeFromRight(150));
     topRow.removeFromRight(6);
     backgroundSelector.setBounds(topRow.removeFromRight(130));
     topRow.removeFromRight(4);
@@ -10027,11 +10045,11 @@ void NinjamVst3AudioProcessorEditor::resized()
     topRow.removeFromRight(3);
     recordFolderButton.setBounds(topRow.removeFromRight(66));
     topRow.removeFromRight(6);
-    // Left side: server fields
-    serverLabel.setBounds(topRow.removeFromLeft(55));
-    serverField.setBounds(topRow.removeFromLeft(140));
-    topRow.removeFromLeft(4);
+    // Left side: Servers button, then the server field (no "Server:" label)
+    serverLabel.setBounds({});
     serverListButton.setBounds(topRow.removeFromLeft(68));
+    topRow.removeFromLeft(4);
+    serverField.setBounds(topRow.removeFromLeft(140));
     topRow.removeFromLeft(4);
     userLabel.setBounds(topRow.removeFromLeft(45));
     userField.setBounds(topRow.removeFromLeft(80));
@@ -10065,24 +10083,11 @@ void NinjamVst3AudioProcessorEditor::resized()
     }
     chatButton.setBounds(controlsRow.removeFromRight(80));
     controlsRow.removeFromRight(10);
-    layoutButton.setBounds(controlsRow.removeFromLeft(40));  // icon-only button
-    controlsRow.removeFromLeft(10);
-    autoLevelButton.setBounds(controlsRow.removeFromLeft(110));
-    controlsRow.removeFromLeft(10);
-    metronomeLabel.setBounds(controlsRow.removeFromLeft(90));
-    metronomeSlider.setBounds(controlsRow.removeFromLeft(80));
-    auto metBtn = controlsRow.removeFromLeft(30);
-    metronomeMuteButton.setBounds(metBtn.reduced(0, 2));
-    controlsRow.removeFromLeft(6);
-    auto syncBtn = controlsRow.removeFromLeft(40);
-    syncButton.setBounds(syncBtn.reduced(0, 2));
-    controlsRow.removeFromLeft(10);
+    // Layout toggle + Auto Level now sit above the master strip, metronome
+    // controls in the footer, Options/? in the top row.
+    metronomeLabel.setBounds({});
     fxButton.setBounds(controlsRow.removeFromLeft(70));
-    controlsRow.removeFromLeft(8);
-    optionsButton.setBounds(controlsRow.removeFromLeft(78));
-    controlsRow.removeFromLeft(8);
-    aboutButton.setBounds(controlsRow.removeFromLeft(24));
-    controlsRow.removeFromLeft(8);
+    controlsRow.removeFromLeft(10);
     tempoLabel.setBounds(controlsRow);
 
     area.removeFromTop(10);
@@ -10099,6 +10104,20 @@ void NinjamVst3AudioProcessorEditor::resized()
         auto chatWidth = (int)(area.getWidth() * 0.20f);
         chatArea = area.removeFromRight(chatWidth);
         area.removeFromRight(10);
+    }
+
+    // Footer row under the mixer (bottom-left): sync to host, metronome on/off, volume.
+    {
+        auto footerRow = area.removeFromBottom(30);
+        area.removeFromBottom(4);
+        footerRow.removeFromLeft(8);
+        // Sync to host, then metronome on/off, then its volume. Squarer buttons:
+        // metronome is square, sync only slightly wider for its label.
+        syncButton.setBounds(footerRow.removeFromLeft(34).reduced(1));
+        footerRow.removeFromLeft(6);
+        metronomeMuteButton.setBounds(footerRow.removeFromLeft(30).reduced(1));
+        footerRow.removeFromLeft(6);
+        metronomeSlider.setBounds(footerRow.removeFromLeft(100).reduced(0, 3));
     }
 
     int numLocal = audioProcessor.getNumLocalChannels();
@@ -10123,8 +10142,23 @@ void NinjamVst3AudioProcessorEditor::resized()
     // Take the users header from the FULL width before splitting into local/master/user.
     // This keeps Transmit, Monitor, bitrate, MIDI/OSC, Spread Outputs, and Popout controls
     // at fixed positions regardless of how many local channels are added.
+    const int masterWidth = 190;
+    const int masterMeterWidth = 18;
+    const int masterControlColumnWidth = 70;
     auto usersHeader = area.removeFromTop(26);
+    area.removeFromTop(6); // breathing room between this row and the mixer below
     usersHeader.removeFromLeft(8);
+    // Above the master strip: layout (vertical/horizontal) toggle and Auto Level.
+    // Uses the same column split as the master strip below, so the layout
+    // toggle sits over the limiter fader and Auto Level over the master fader.
+    {
+        auto masterHeader = usersHeader.removeFromRight(masterWidth).reduced(4, 0).withTrimmedTop(1);
+        masterHeader.removeFromRight(masterMeterWidth);
+        auto limiterCol = masterHeader.removeFromLeft(masterControlColumnWidth);
+        layoutButton.setBounds(limiterCol.withSizeKeepingCentre(40, limiterCol.getHeight()));
+        autoLevelButton.setBounds(masterHeader.reduced(2, 0));
+        usersHeader.removeFromRight(6);
+    }
     // Left to right: Transmit, Monitor, Bitrate (quality), MIDI/OSC, Spread Outputs, Popout
     transmitButton.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
     usersHeader.removeFromLeft(4);
@@ -10136,14 +10170,11 @@ void NinjamVst3AudioProcessorEditor::resized()
     usersHeader.removeFromLeft(10);
     spreadOutputsButton.setBounds(usersHeader.removeFromLeft(118).withTrimmedTop(2));
     usersHeader.removeFromLeft(6);
-    usersPopoutButton.setBounds(usersHeader.removeFromLeft(60).withTrimmedTop(2));
-    usersHeader.removeFromLeft(6);
     maxChannelsLabel.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
     // Hide the Connected Users label — no longer used
     usersLabel.setBounds(juce::Rectangle<int>());
 
     // Now split the remaining area into local / user / master
-    int masterWidth = 190;
     int maxLocalWidth;
     if (usersPoppedOut)
         maxLocalWidth = area.getWidth() - masterWidth;
@@ -10162,6 +10193,11 @@ void NinjamVst3AudioProcessorEditor::resized()
         userList.setBounds(userArea);
     else
         userList.setBounds(juce::Rectangle<int>()); // hide while popped out
+
+    // Popout icon sits in the top-right corner of the (dark) users area.
+    usersPopoutButton.setBounds(juce::Rectangle<int>(24, 22)
+                                    .withPosition(userArea.getRight() - 24 - 4, userArea.getY() + 4));
+    usersPopoutButton.toFront(false);
 
     // Combined header row: "You" label on the left, "Chord:" after it,
     // then +/- buttons and voice toggle at fixed positions so they don't move
@@ -10311,14 +10347,15 @@ void NinjamVst3AudioProcessorEditor::resized()
         localDelaySendKnobs[(size_t)i].setBounds(dlyKnobRect);
     }
 
-    masterFaderLabel.setBounds(masterArea.removeFromTop(20));
     auto masterInner = masterArea.reduced(4);
-    auto masterMeterWidth = 18;
     auto masterMeterArea = masterInner.removeFromRight(masterMeterWidth);
-    auto controlColumn = masterInner.removeFromLeft(70);
-    auto fxColumn = masterInner;
+    auto controlColumn = masterInner.removeFromLeft(masterControlColumnWidth);
 
+    // "Master" sits on the Limiter button's row, centred over its own fader.
     limiterButton.setBounds(controlColumn.removeFromTop(20));
+    masterFaderLabel.setBounds(masterInner.removeFromTop(20));
+    masterInner.removeFromTop(2);
+    auto fxColumn = masterInner;
 
     int bottomHeight = 70;
     if (bottomHeight > controlColumn.getHeight())

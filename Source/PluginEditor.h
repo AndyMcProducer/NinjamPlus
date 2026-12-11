@@ -1909,6 +1909,86 @@ public:
     }
 };
 
+// Draws an icon in place of a TextButton's text, keeping the default button
+// background so it matches the other buttons. The glyph comes from the button's
+// "iconGlyph" property: "cog", or "popout" (text "Pop-in" draws the pop-in arrow).
+class IconGlyphButtonLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawButtonBackground(juce::Graphics& g, juce::Button& button, const juce::Colour& bg,
+                              bool highlighted, bool down) override
+    {
+        juce::LookAndFeel::getDefaultLookAndFeel().drawButtonBackground(g, button, bg, highlighted, down);
+    }
+
+    void drawButtonText(juce::Graphics& g, juce::TextButton& button, bool, bool) override
+    {
+        const auto glyph = button.getProperties()["iconGlyph"].toString();
+        auto colour = button.findColour(button.getToggleState() ? juce::TextButton::textColourOnId
+                                                                : juce::TextButton::textColourOffId)
+                          .withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.5f);
+        auto b = button.getLocalBounds().toFloat();
+        const float size = juce::jmin(b.getWidth(), b.getHeight()) * 0.62f;
+        auto box = juce::Rectangle<float>(size, size).withCentre(b.getCentre());
+
+        if (glyph == "cog")
+            drawCog(g, box, colour);
+        else if (glyph == "popout")
+            drawPopout(g, box, colour, button.getButtonText().equalsIgnoreCase("Pop-in"));
+    }
+
+private:
+    static void drawCog(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+    {
+        const auto c = box.getCentre();
+        const float outer = box.getWidth() * 0.5f;
+        const float inner = outer * 0.72f;
+        constexpr int teeth = 8;
+        juce::Path cog;
+        for (int i = 0; i < teeth * 2; ++i)
+        {
+            // Each tooth: two points on the outer radius, then two on the inner one.
+            const float a0 = juce::MathConstants<float>::twoPi * (float)i / (float)(teeth * 2);
+            const float a1 = juce::MathConstants<float>::twoPi * (float)(i + 1) / (float)(teeth * 2);
+            const float r = (i % 2 == 0) ? outer : inner;
+            const auto p0 = c.getPointOnCircumference(r, a0 + 0.06f);
+            const auto p1 = c.getPointOnCircumference(r, a1 - 0.06f);
+            if (i == 0) cog.startNewSubPath(p0); else cog.lineTo(p0);
+            cog.lineTo(p1);
+        }
+        cog.closeSubPath();
+        cog.addEllipse(juce::Rectangle<float>(outer * 0.7f, outer * 0.7f).withCentre(c));
+        cog.setUsingNonZeroWinding(false); // punch the centre hole
+        g.setColour(colour);
+        g.fillPath(cog);
+    }
+
+    static void drawPopout(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour, bool popIn)
+    {
+        const float t = juce::jmax(1.2f, box.getWidth() * 0.1f);
+        g.setColour(colour);
+        // Window frame open at the top-right corner.
+        auto frame = box.reduced(t * 0.5f);
+        const float gap = frame.getWidth() * 0.45f;
+        juce::Path f;
+        f.startNewSubPath(frame.getRight() - gap, frame.getY());
+        f.lineTo(frame.getX(), frame.getY());
+        f.lineTo(frame.getX(), frame.getBottom());
+        f.lineTo(frame.getRight(), frame.getBottom());
+        f.lineTo(frame.getRight(), frame.getY() + gap);
+        g.strokePath(f, juce::PathStrokeType(t, juce::PathStrokeType::mitered));
+
+        // Arrow pointing out of the frame (or back in for "Pop-in").
+        const juce::Point<float> corner(box.getRight(), box.getY());
+        const juce::Point<float> inside = box.getCentre();
+        const auto from = popIn ? corner : inside;
+        const auto to = popIn ? inside : corner;
+        juce::Path arrow;
+        arrow.addArrow(juce::Line<float>(from, to), t, t * 3.2f, t * 3.2f);
+        g.fillPath(arrow);
+    }
+};
+
 class ClickableLabel : public juce::Label
 {
 public:
@@ -2022,6 +2102,7 @@ public:
     float recordPulsePhase = 0.0f;
     CustomKnobLookAndFeel customKnobLookAndFeel;
     FaderIconLookAndFeel faderIconLookAndFeel;
+    IconGlyphButtonLookAndFeel iconGlyphLookAndFeel;
     MetronomeButtonLookAndFeel metronomeBtnLAF;
     SyncIconLookAndFeel syncIconLAF;
     ATButtonLookAndFeel atBtnLAF;
