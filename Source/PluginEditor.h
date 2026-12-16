@@ -12,6 +12,8 @@ struct WinVideoReader;  // Windows Media Foundation frame reader (defined in Plu
 #endif
 
 class GifPickerPanel;
+class ThemeScreenshotPreview;  // hover preview window (defined in PluginEditor.cpp)
+class ThemeInstallWindow;      // theme installer window (defined in PluginEditor.cpp)
 
 class EditorBackgroundComponent : public juce::Component
 {
@@ -1911,7 +1913,8 @@ public:
 
 // Draws an icon in place of a TextButton's text, keeping the default button
 // background so it matches the other buttons. The glyph comes from the button's
-// "iconGlyph" property: "cog", or "popout" (text "Pop-in" draws the pop-in arrow).
+// "iconGlyph" property: "cog", "cogwave" (cog with a waveform inside it), or
+// "popout" (text "Pop-in" draws the pop-in arrow).
 class IconGlyphButtonLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
@@ -1933,6 +1936,8 @@ public:
 
         if (glyph == "cog")
             drawCog(g, box, colour);
+        else if (glyph == "cogwave")
+            drawCogWave(g, box.expanded(box.getWidth() * 0.13f), colour);
         else if (glyph == "popout")
             drawPopout(g, box, colour, button.getButtonText().equalsIgnoreCase("Pop-in"));
     }
@@ -1961,6 +1966,50 @@ private:
         cog.setUsingNonZeroWinding(false); // punch the centre hole
         g.setColour(colour);
         g.fillPath(cog);
+    }
+
+    // Cog with a big centre hole holding a small waveform (the quality button).
+    static void drawCogWave(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+    {
+        const auto c = box.getCentre();
+        const float outer = box.getWidth() * 0.5f;
+        const float body = outer * 0.80f;  // gear body; teeth reach out to `outer`
+        const float hole = outer * 0.60f;  // centre hole the waveform sits in
+        constexpr int teeth = 8;
+
+        juce::Path cog;
+        for (int i = 0; i < teeth * 2; ++i)
+        {
+            const float a0 = juce::MathConstants<float>::twoPi * (float) i / (float) (teeth * 2);
+            const float a1 = juce::MathConstants<float>::twoPi * (float) (i + 1) / (float) (teeth * 2);
+            const float r = (i % 2 == 0) ? outer : body;
+            const auto p0 = c.getPointOnCircumference(r, a0 + 0.06f);
+            const auto p1 = c.getPointOnCircumference(r, a1 - 0.06f);
+            if (i == 0) cog.startNewSubPath(p0); else cog.lineTo(p0);
+            cog.lineTo(p1);
+        }
+        cog.closeSubPath();
+        cog.addEllipse(juce::Rectangle<float>(hole * 2.0f, hole * 2.0f).withCentre(c));
+        cog.setUsingNonZeroWinding(false); // punch the centre hole
+        g.setColour(colour);
+        g.fillPath(cog);
+
+        // Waveform inside the hole: a centre line with bars of varying height.
+        static const float heights[] = { 0.42f, 0.80f, 1.00f, 0.62f, 0.88f };
+        constexpr int numBars = 5;
+        const float waveW = hole * 1.55f;
+        const float spacing = waveW / (float) numBars;
+        const float maxH = hole * 0.50f;
+        const float barW = juce::jmax(1.0f, spacing * 0.60f);
+
+        g.drawLine(c.x - waveW * 0.5f, c.y, c.x + waveW * 0.5f, c.y, barW * 0.75f);
+
+        for (int i = 0; i < numBars; ++i)
+        {
+            const float x = c.x - waveW * 0.5f + (i + 0.5f) * spacing;
+            const float h = heights[i] * maxH;
+            g.drawLine(x, c.y - h, x, c.y + h, barW);
+        }
     }
 
     static void drawPopout(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour, bool popIn)
@@ -2047,6 +2096,31 @@ private:
     juce::Slider slider;
 };
 
+// Theme (skin) picker: identical to a normal ComboBox, except that while the
+// list is open and the mouse is over one of the theme names, it reports the
+// hovered theme name so a screenshot preview can be shown next to it. The last
+// entry of the list is reserved for "Install Theme...".
+class ThemePreviewComboBox : public juce::ComboBox
+{
+public:
+    // Item id of the "Install Theme..." entry at the bottom of the list.
+    static constexpr int installItemId = 100000;
+
+    explicit ThemePreviewComboBox(const juce::String& name)
+        : juce::ComboBox(name)
+    {
+    }
+
+    // Called with the theme name to preview, or with an empty string when the
+    // mouse has left the list (the receiver decides whether to hide).
+    std::function<void(const juce::String&)> onPreviewHover;
+
+    // Called instead of changing the selection when "Install Theme..." is picked.
+    std::function<void()> onInstallRequested;
+
+    void showPopup() override;
+};
+
 class NinjamVst3AudioProcessorEditor : public juce::AudioProcessorEditor,
                                        public juce::Timer,
                                        private juce::OSCReceiver,
@@ -2077,7 +2151,21 @@ public:
     void unregisterSamplerFxKnobLearnTarget(juce::Component& component, int slotIndex);
     void showMidiLearnMenuForComponent(juce::Component& component, juce::Point<int> screenPos);
     juce::LookAndFeel& getSamplerKnobLookAndFeel() { return customKnobLookAndFeel; }
-    
+
+    // Shows (or, with an empty name, hides) the screenshot preview that follows
+    // the mouse over the theme picker.
+    void showThemeScreenshotPreview(const juce::String& themeName);
+    void hideThemeScreenshotPreview();
+    void hideThemeScreenshotPreviewIfMouseElsewhere();
+
+    // Opens (or re-raises) the window used to install themes from a folder of
+    // theme folders / theme ZIPs.
+    void showThemeInstallWindow();
+
+    // Re-reads the textures folder and rebuilds the theme list, keeping the
+    // theme called preferTextureName selected when it is still around.
+    void rescanThemeList(const juce::String& preferTextureName, bool forceRescan = false);
+
     juce::Image backgroundImage;
     juce::Image radioKnobImage;
     juce::Image faderKnobImage;
@@ -2138,7 +2226,8 @@ private:
     LeftClickOnlyTextButton transmitButton{ "Transmit" };
     LeftClickOnlyTextButton localMonitorButton{ "Monitor Local" };
     LeftClickOnlyTextButton voiceChatButton{ "Voice Chat" };
-    juce::ComboBox bitrateSelector;
+    LeftClickOnlyTextButton qualityButton{ "Quality" };
+    int selectedQualityId = 2; // 1..6, matches the old bitrateSelector ids
     LeftClickOnlyTextButton midiRelayTargetSelector{ "" };
     LeftClickOnlyTextButton layoutButton{ "" };
     LeftClickOnlyTextButton opusSyncToggle{ "HD" };
@@ -2154,7 +2243,10 @@ private:
     LeftClickOnlyTextButton recordFolderButton{ "Rec Folder" };
     juce::Label recordStatusLabel;
     juce::Label tempoLabel;
-    juce::ComboBox backgroundSelector{ "Background" };
+    ThemePreviewComboBox backgroundSelector{ "Background" };
+    std::unique_ptr<ThemeScreenshotPreview> themeScreenshotPreview;
+    std::unique_ptr<ThemeInstallWindow> themeInstallWindow;
+    juce::String previewThemeName;
     LeftClickOnlyToggleButton videoBgToggle{ "Video BG" };
     LeftClickOnlyTextButton videoButton{ "Video Room" };
     LeftClickOnlyTextButton samplePadsButton{ "" };

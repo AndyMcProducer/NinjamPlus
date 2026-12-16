@@ -8496,6 +8496,991 @@ public:
 };
 }
 
+//==============================================================================
+// Hover preview for the skin picker: while the mouse is over a theme name, a
+// borderless window next to the picker shows that theme's screenshot.
+
+namespace themeScreenshotHelpers
+{
+    // Looks for an image next to the given base name, e.g. "screenshot.png".
+    static juce::File findImage(const juce::File& directory, const juce::String& baseName)
+    {
+        for (const char* extension : { ".png", ".jpg", ".jpeg" })
+        {
+            const auto candidate = directory.getChildFile(baseName + extension);
+
+            if (candidate.existsAsFile())
+                return candidate;
+        }
+
+        return {};
+    }
+
+    // Maps lower-cased file names to files under Pictures\Screenshots so a hover
+    // can find a screenshot by theme name. Rescanned every so often, so shots
+    // dropped in while the app is running are picked up too.
+    static const std::map<juce::String, juce::File>& screenshotIndex()
+    {
+        static std::map<juce::String, juce::File> index;
+        static juce::uint32 lastScanMs = 0;
+
+        const auto now = juce::Time::getMillisecondCounter();
+
+        if (lastScanMs != 0 && now - lastScanMs < 10000)
+            return index;
+
+        index.clear();
+
+        const auto screenshotsDir = juce::File::getSpecialLocation(juce::File::userPicturesDirectory)
+                                        .getChildFile("Screenshots");
+
+        if (screenshotsDir.isDirectory())
+        {
+            const auto files = screenshotsDir.findChildFiles(juce::File::findFiles, true, "*.png;*.jpg;*.jpeg");
+
+            for (const auto& file : files)
+                index.emplace(file.getFileNameWithoutExtension().toLowerCase(), file);
+        }
+
+        lastScanMs = now;
+        return index;
+    }
+
+    static juce::File findScreenshot(const juce::String& themeName, const juce::File& themeFolder)
+    {
+        if (themeName.isEmpty())
+            return {};
+
+        // A screenshot shipped inside the theme folder wins: theme ZIPs can
+        // carry their own preview image, either called "screenshot" or named
+        // after the theme itself.
+        if (themeFolder.isDirectory())
+        {
+            if (const auto bundled = findImage(themeFolder, "screenshot"); bundled.existsAsFile())
+                return bundled;
+
+            if (const auto namedAfterTheme = findImage(themeFolder, themeName); namedAfterTheme.existsAsFile())
+                return namedAfterTheme;
+        }
+
+        const auto stored = findImage(juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                                          .getChildFile("NINJAMplus")
+                                          .getChildFile("screenshots"),
+                                      themeName);
+
+        if (stored.existsAsFile())
+            return stored;
+
+        const auto& index = screenshotIndex();
+        const auto found = index.find(themeName.toLowerCase());
+
+        if (found != index.end())
+            return found->second;
+
+        // Last resort: the skin's own background image.
+        if (themeFolder.isDirectory())
+            return findImage(themeFolder, "bg");
+
+        return {};
+    }
+
+    // Decodes a screenshot downscaled to a size no preview ever needs more
+    // than, keeping the most recent few so re-hovering a theme is instant.
+    static juce::Image loadImage(const juce::File& file)
+    {
+        struct Cached
+        {
+            juce::String path;
+            juce::Image image;
+        };
+
+        static std::vector<Cached> cache;
+        static constexpr size_t maxCached = 6;
+
+        const auto path = file.getFullPathName();
+
+        for (const auto& entry : cache)
+            if (entry.path == path)
+                return entry.image;
+
+        auto image = juce::ImageFileFormat::loadFrom(file);
+
+        if (!image.isValid())
+            return {};
+
+        constexpr int maxCachedWidth = 1400;
+
+        if (image.getWidth() > maxCachedWidth)
+            image = image.rescaled(maxCachedWidth,
+                                   juce::jmax(1, juce::roundToInt((float) image.getHeight()
+                                                                   * (float) maxCachedWidth
+                                                                   / (float) image.getWidth())),
+                                   juce::Graphics::mediumResamplingQuality);
+
+        if (cache.size() >= maxCached)
+            cache.erase(cache.begin());
+
+        cache.push_back({ path, image });
+        return image;
+    }
+
+    // Screen bounds of the popup list while it is open (JUCE calls the menu
+    // windows "menu").
+    static juce::Rectangle<int> openMenuScreenBounds()
+    {
+        if (const auto* menu = juce::Component::getCurrentlyModalComponent())
+            if (menu->isVisible() && menu->getName() == "menu")
+                return menu->getScreenBounds();
+
+        return {};
+    }
+}
+
+class ThemeScreenshotPreview : public juce::Component
+{
+public:
+    ThemeScreenshotPreview()
+    {
+        setOpaque(true);
+        setAlwaysOnTop(true);
+        setInterceptsMouseClicks(false, false);
+        addToDesktop(juce::ComponentPeer::windowIsTemporary | juce::ComponentPeer::windowIgnoresMouseClicks);
+    }
+
+    void showScreenshot(const juce::String& name, const juce::Image& screenshot,
+                        const juce::Rectangle<int>& anchor)
+    {
+        themeName = name;
+        image = screenshot;
+
+        int imageWidth  = 320;
+        int imageHeight = 140;
+
+        if (image.isValid())
+        {
+            constexpr float maxWidth  = 560.0f;
+            constexpr float maxHeight = 400.0f;
+            const auto scale = juce::jmin(maxWidth  / (float) image.getWidth(),
+                                          maxHeight / (float) image.getHeight(),
+                                          1.0f);
+
+            imageWidth  = juce::roundToInt((float) image.getWidth()  * scale);
+            imageHeight = juce::roundToInt((float) image.getHeight() * scale);
+        }
+
+        setSize(juce::jmax(imageWidth, 240) + border * 2,
+                imageHeight + titleHeight + border * 2);
+        positionNextTo(anchor);
+        setVisible(true);
+        repaint();
+    }
+
+    void hidePreview()
+    {
+        setVisible(false);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        auto bounds = getLocalBounds();
+
+        g.fillAll(juce::Colour(0xff14181c));
+
+        const auto titleArea = bounds.removeFromTop(titleHeight);
+        g.setColour(juce::Colours::white);
+        g.setFont(15.0f);
+        g.drawText(themeName, titleArea.reduced(8, 0), juce::Justification::centredLeft, false);
+
+        const auto imageArea = bounds.reduced(border);
+
+        if (image.isValid())
+        {
+            g.drawImageWithin(image, imageArea.getX(), imageArea.getY(),
+                              imageArea.getWidth(), imageArea.getHeight(),
+                              juce::RectanglePlacement::centred, false);
+        }
+        else
+        {
+            g.setColour(juce::Colours::white.withAlpha(0.75f));
+            g.setFont(13.0f);
+            g.drawText("No screenshot for this theme yet", imageArea,
+                       juce::Justification::centred, false);
+        }
+
+        g.setColour(juce::Colours::white.withAlpha(0.35f));
+        g.drawRect(getLocalBounds(), 1);
+    }
+
+private:
+    void positionNextTo(const juce::Rectangle<int>& anchor)
+    {
+        int x = anchor.getX() - getWidth() - 12;
+        int y = anchor.getY();
+
+        if (const auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(anchor))
+        {
+            const auto& area = display->userArea;
+
+            x = juce::jmax(area.getX() + 8, x);
+
+            const auto maxY = juce::jmax(area.getY() + 8, area.getBottom() - getHeight() - 8);
+            y = juce::jlimit(area.getY() + 8, maxY, y);
+        }
+
+        setTopLeftPosition(x, y);
+    }
+
+    static constexpr int titleHeight = 24;
+    static constexpr int border      = 4;
+
+    juce::String themeName;
+    juce::Image image;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ThemeScreenshotPreview)
+};
+
+// One row of the theme picker's popup list. It draws itself exactly like a
+// standard menu item would, and reports hover so the preview can follow it.
+class ThemePreviewMenuItem final : public juce::PopupMenu::CustomComponent
+{
+public:
+    ThemePreviewMenuItem(juce::String nameIn,
+                         const juce::PopupMenu::Options& optionsIn,
+                         std::function<void(const juce::String&)> hoverCallback)
+        : juce::PopupMenu::CustomComponent(true),  // clicks trigger the item as usual
+          themeName(std::move(nameIn)),
+          options(optionsIn),
+          onHover(std::move(hoverCallback))
+    {
+    }
+
+    ~ThemePreviewMenuItem() override
+    {
+        // The list has gone away, so the preview should go with it.
+        notify({});
+    }
+
+    void getIdealSize(int& idealWidth, int& idealHeight) override
+    {
+        getLookAndFeel().getIdealPopupMenuItemSizeWithOptions(themeName, false,
+                                                              options.getStandardItemHeight(),
+                                                              idealWidth, idealHeight, options);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        juce::PopupMenu::Item item;
+        item.text = themeName;
+        item.isEnabled = isEnabled();
+
+        if (const auto* own = getItem())
+        {
+            item.isTicked  = own->isTicked;
+            item.isEnabled = own->isEnabled;
+        }
+
+        getLookAndFeel().drawPopupMenuItemWithOptions(g, getLocalBounds(), isItemHighlighted(),
+                                                      item, options);
+    }
+
+    void mouseEnter(const juce::MouseEvent&) override { notify(themeName); }
+
+    void mouseExit(const juce::MouseEvent&) override
+    {
+        // The receiver decides whether the mouse has really left the picker -
+        // moving on to another theme (or the picker itself) shouldn't flicker
+        // the preview off.
+        notify({});
+    }
+
+private:
+    void notify(const juce::String& name)
+    {
+        if (onHover != nullptr)
+            onHover(name);
+    }
+
+    juce::String themeName;
+    juce::PopupMenu::Options options;
+    std::function<void(const juce::String&)> onHover;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ThemePreviewMenuItem)
+};
+
+void ThemePreviewComboBox::showPopup()
+{
+    if (!isEnabled())
+        return;
+
+    juce::PopupMenu menu = *getRootMenu();
+    const auto selectedId = getSelectedId();
+
+    juce::PopupMenu::Options options = juce::PopupMenu::Options()
+                                           .withTargetComponent(this)
+                                           .withItemThatMustBeVisible(selectedId)
+                                           .withInitiallySelectedItem(selectedId)
+                                           .withMinimumWidth(getWidth())
+                                           .withMaximumNumColumns(1);
+
+    juce::Label* comboLabel = nullptr;
+
+    for (int i = 0; i < getNumChildComponents(); ++i)
+        if (auto* label = dynamic_cast<juce::Label*>(getChildComponent(i)))
+        {
+            comboLabel = label;
+            break;
+        }
+
+    if (comboLabel != nullptr)
+        options = getLookAndFeel().getOptionsForComboBoxPopupMenu(*this, *comboLabel);
+    else
+        options = options.withStandardItemHeight(getHeight());
+
+    for (juce::PopupMenu::MenuItemIterator iterator(menu, true); iterator.next();)
+    {
+        auto& item = iterator.getItem();
+
+        if (item.itemID != 0)
+            item.isTicked = (item.itemID == selectedId);
+
+        if (item.isSeparator || item.itemID == installItemId)
+            continue;
+        if (item.isSectionHeader)
+            continue;
+
+        item.setCustomComponent(juce::ReferenceCountedObjectPtr<juce::PopupMenu::CustomComponent>(
+            new ThemePreviewMenuItem(item.text, options, onPreviewHover)));
+    }
+
+    menu.setLookAndFeel(&getLookAndFeel());
+
+    juce::Component::SafePointer<ThemePreviewComboBox> safeThis(this);
+
+    menu.showMenuAsync(options, [safeThis](int result)
+    {
+        if (safeThis == nullptr)
+            return;
+
+        safeThis->hidePopup();
+
+        if (safeThis->onPreviewHover != nullptr)
+            safeThis->onPreviewHover({});
+
+        // The install entry doesn't change the selection - it opens the
+        // installer window instead.
+        if (result == installItemId)
+        {
+            if (safeThis->onInstallRequested != nullptr)
+                safeThis->onInstallRequested();
+
+            return;
+        }
+
+        if (result != 0)
+            safeThis->setSelectedId(result);
+    });
+}
+
+//==============================================================================
+// Cache for the textures directory scan, so we only rescan when the directory
+// has actually changed (files added/removed/modified). This avoids repeated
+// findChildFiles calls on every GUI open.
+struct TextureScanCache
+{
+    juce::String texturesDirPath;
+    juce::int64 dirModificationTime = 0;
+    juce::Array<juce::File> cachedFiles;
+};
+static TextureScanCache textureScanCache;
+
+//==============================================================================
+// Theme installer: pick a folder that holds theme folders (or ZIPs of theme
+// folders), preview each one from its image file - which is named after the
+// skin itself - and install it into the per-user textures folder.
+namespace themeInstallHelpers
+{
+    struct FoundTheme
+    {
+        juce::String name;
+        juce::File sourceFolder;   // set when the theme is a folder on disk
+        juce::File sourceZip;      // set when the theme is a ZIP archive
+        juce::Image preview;
+    };
+
+    static juce::File texturesDestination()
+    {
+        return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+            .getChildFile("NINJAMplus")
+            .getChildFile("textures");
+    }
+
+    static bool isAlreadyInstalled(const juce::String& name)
+    {
+        return texturesDestination().getChildFile(name).exists();
+    }
+
+    static bool folderLooksLikeTheme(const juce::File& folder)
+    {
+        return folder.isDirectory()
+            && ! folder.findChildFiles(juce::File::findFiles, false, "bg.*").isEmpty();
+    }
+
+    static bool zipLooksLikeTheme(const juce::File& zipFile)
+    {
+        juce::ZipFile zip(zipFile);
+
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+        {
+            const auto* entry = zip.getEntry(i);
+
+            if (entry == nullptr || entry->filename.endsWithChar('/'))
+                continue;
+
+            if (juce::File(entry->filename).getFileName().matchesWildcard("bg.*", false))
+                return true;
+        }
+
+        return false;
+    }
+
+    // The folder inside the ZIP that actually holds the theme - the one
+    // containing bg.* - e.g. "Amber" or "Resources/textures/Seb Simpson".
+    // Empty when the theme's files sit at the top level of the archive.
+    static juce::String themeFolderInsideZip(const juce::ZipFile& zip)
+    {
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+        {
+            const auto* entry = zip.getEntry(i);
+
+            if (entry == nullptr || entry->filename.endsWithChar('/'))
+                continue;
+
+            if (! juce::File(entry->filename).getFileName().matchesWildcard("bg.*", false))
+                continue;
+
+            const auto slash = entry->filename.lastIndexOfChar('/');
+
+            return slash >= 0 ? entry->filename.substring(0, slash) : juce::String();
+        }
+
+        return {};
+    }
+
+    static juce::Image downscale(juce::Image image, int maxWidth)
+    {
+        if (image.isValid() && image.getWidth() > maxWidth)
+            image = image.rescaled(maxWidth,
+                                   juce::jmax(1, juce::roundToInt((float) image.getHeight()
+                                                                   * (float) maxWidth
+                                                                   / (float) image.getWidth())),
+                                   juce::Graphics::mediumResamplingQuality);
+
+        return image;
+    }
+
+    static juce::Image loadThumbnail(const juce::File& file)
+    {
+        return downscale(juce::ImageFileFormat::loadFrom(file), 512);
+    }
+
+    static bool isImageFile(const juce::File& file, const juce::String& expectedName)
+    {
+        const auto extension = file.getFileExtension().toLowerCase();
+
+        return file.getFileNameWithoutExtension().equalsIgnoreCase(expectedName)
+            && (extension == ".png" || extension == ".jpg" || extension == ".jpeg");
+    }
+
+    // Preview image of a theme ZIP: <name>.png inside it, then screenshot.png,
+    // then the skin's own background image.
+    static juce::Image previewFromZip(const juce::File& zipFile, const juce::String& name)
+    {
+        juce::ZipFile zip(zipFile);
+
+        const juce::String candidates[] = { name, "screenshot", "bg" };
+
+        for (const auto& candidate : candidates)
+        {
+            for (int i = 0; i < zip.getNumEntries(); ++i)
+            {
+                const auto* entry = zip.getEntry(i);
+
+                if (entry == nullptr || entry->filename.endsWithChar('/'))
+                    continue;
+
+                if (! isImageFile(juce::File(entry->filename), candidate))
+                    continue;
+
+                std::unique_ptr<juce::InputStream> stream(zip.createStreamForEntry(i));
+
+                if (stream == nullptr)
+                    continue;
+
+                auto image = downscale(juce::ImageFileFormat::loadFrom(*stream), 512);
+
+                if (image.isValid())
+                    return image;
+            }
+        }
+
+        return {};
+    }
+
+    // Preview image of a theme folder: <name>.png inside it (the image shares
+    // the skin's name), then screenshot.png, then <name>.png beside it, then
+    // the skin's own background image.
+    static juce::Image previewForFolder(const juce::File& folder, const juce::String& name,
+                                        const juce::File& scannedFolder)
+    {
+        const juce::File candidates[] = { themeScreenshotHelpers::findImage(folder, name),
+                                          themeScreenshotHelpers::findImage(folder, "screenshot"),
+                                          themeScreenshotHelpers::findImage(scannedFolder, name),
+                                          themeScreenshotHelpers::findImage(folder, "bg") };
+
+        for (const auto& candidate : candidates)
+        {
+            if (! candidate.existsAsFile())
+                continue;
+
+            auto image = loadThumbnail(candidate);
+
+            if (image.isValid())
+                return image;
+        }
+
+        return {};
+    }
+
+    static FoundTheme themeFromFolder(const juce::File& folder, const juce::File& scannedFolder)
+    {
+        FoundTheme theme;
+        theme.name = folder.getFileName();
+        theme.sourceFolder = folder;
+        theme.preview = previewForFolder(folder, theme.name, scannedFolder);
+        return theme;
+    }
+
+    static FoundTheme themeFromZip(const juce::File& zipFile, const juce::File& scannedFolder)
+    {
+        juce::ZipFile zip(zipFile);
+        const auto themeFolder = themeFolderInsideZip(zip);
+
+        FoundTheme theme;
+        theme.name = themeFolder.isNotEmpty() ? juce::File(themeFolder).getFileName()
+                                              : zipFile.getFileNameWithoutExtension();
+        theme.sourceZip = zipFile;
+        theme.preview = previewFromZip(zipFile, theme.name);
+
+        if (! theme.preview.isValid())
+        {
+            if (const auto beside = themeScreenshotHelpers::findImage(scannedFolder, theme.name);
+                beside.existsAsFile())
+            {
+                theme.preview = loadThumbnail(beside);
+            }
+        }
+
+        return theme;
+    }
+
+    static std::vector<FoundTheme> scanForThemes(const juce::File& folder)
+    {
+        std::vector<FoundTheme> found;
+
+        for (const auto& child : folder.findChildFiles(juce::File::findDirectories, false))
+        {
+            if (child.getFileName().equalsIgnoreCase("Skin Template"))
+                continue;
+
+            if (folderLooksLikeTheme(child))
+                found.push_back(themeFromFolder(child, folder));
+        }
+
+        for (const auto& zipFile : folder.findChildFiles(juce::File::findFiles, false, "*.zip"))
+            if (zipLooksLikeTheme(zipFile))
+                found.push_back(themeFromZip(zipFile, folder));
+
+        return found;
+    }
+
+    static bool extractZip(const juce::File& zipFile, const juce::File& destination, juce::String& error)
+    {
+        juce::ZipFile zip(zipFile);
+
+        if (zip.getNumEntries() == 0)
+        {
+            error = "The ZIP file could not be read.";
+            return false;
+        }
+
+        // Everything inside the theme's own folder is kept; anything else in
+        // the archive (packaging folders, readmes) is left alone.
+        const auto themeFolder = themeFolderInsideZip(zip);
+        int written = 0;
+
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+        {
+            const auto* entry = zip.getEntry(i);
+
+            if (entry == nullptr || entry->filename.endsWithChar('/'))
+                continue;
+
+            auto relative = entry->filename;
+
+            if (themeFolder.isNotEmpty())
+            {
+                if (! relative.startsWithIgnoreCase(themeFolder + "/"))
+                    continue;
+
+                relative = relative.substring(themeFolder.length() + 1);
+            }
+
+            if (relative.isEmpty())
+                continue;
+
+            // Never let an archive write outside the theme folder.
+            if (relative.startsWithChar('/') || relative.containsIgnoreCase("../") || relative.containsIgnoreCase("..\\"))
+                continue;
+
+            const auto outFile = destination.getChildFile(relative);
+            outFile.getParentDirectory().createDirectory();
+
+            std::unique_ptr<juce::InputStream> stream(zip.createStreamForEntry(i));
+
+            if (stream == nullptr)
+            {
+                error = "Could not read an entry of the ZIP file.";
+                destination.deleteRecursively();
+                return false;
+            }
+
+            juce::MemoryOutputStream data;
+            data.writeFromInputStream(*stream, -1);
+
+            if (! outFile.replaceWithData(data.getData(), data.getDataSize()))
+            {
+                error = "Could not write to " + destination.getFullPathName();
+                destination.deleteRecursively();
+                return false;
+            }
+
+            ++written;
+        }
+
+        if (written == 0)
+        {
+            error = "The ZIP file contains no theme files.";
+            destination.deleteRecursively();
+            return false;
+        }
+
+        return true;
+    }
+
+    static bool install(const FoundTheme& theme, juce::String& error)
+    {
+        const auto destination = texturesDestination().getChildFile(theme.name);
+
+        if (destination.exists())
+            return true;
+
+        if (theme.sourceZip.existsAsFile())
+            return extractZip(theme.sourceZip, destination, error);
+
+        if (theme.sourceFolder.isDirectory())
+        {
+            destination.getParentDirectory().createDirectory();
+
+            if (theme.sourceFolder.copyDirectoryTo(destination))
+                return true;
+
+            error = "Could not copy " + theme.sourceFolder.getFullPathName();
+            return false;
+        }
+
+        error = "Unknown theme source.";
+        return false;
+    }
+}
+
+// One theme found by a scan: thumbnail, name, where it came from and an
+// Install button.
+class ThemeInstallRow final : public juce::Component
+{
+public:
+    static constexpr int rowHeight = 64;
+
+    ThemeInstallRow(themeInstallHelpers::FoundTheme themeIn,
+                    std::function<void(ThemeInstallRow&)> installCallback)
+        : theme(std::move(themeIn)), onInstall(std::move(installCallback))
+    {
+        nameLabel.setText(theme.name, juce::dontSendNotification);
+        nameLabel.setJustificationType(juce::Justification::centredLeft);
+        nameLabel.setFont(juce::Font(15.0f, juce::Font::bold));
+        nameLabel.setInterceptsMouseClicks(false, false);
+        addAndMakeVisible(nameLabel);
+
+        sourceLabel.setText(theme.sourceZip.existsAsFile() ? "Theme ZIP" : "Theme folder",
+                            juce::dontSendNotification);
+        sourceLabel.setJustificationType(juce::Justification::centredLeft);
+        sourceLabel.setFont(juce::Font(12.0f));
+        sourceLabel.setColour(juce::Label::textColourId, juce::Colours::white.withAlpha(0.6f));
+        sourceLabel.setInterceptsMouseClicks(false, false);
+        addAndMakeVisible(sourceLabel);
+
+        installButton.setButtonText("Install");
+        installButton.setTooltip("Copy this theme into Documents\\NINJAMplus\\textures");
+        installButton.onClick = [this]
+        {
+            if (onInstall != nullptr)
+                onInstall(*this);
+        };
+        addAndMakeVisible(installButton);
+
+        if (themeInstallHelpers::isAlreadyInstalled(theme.name))
+            markInstalled();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(juce::Colour(0xff1b2024));
+
+        auto thumb = getLocalBounds().reduced(8, 6).removeFromLeft(88);
+
+        if (theme.preview.isValid())
+        {
+            g.drawImageWithin(theme.preview, thumb.getX(), thumb.getY(),
+                              thumb.getWidth(), thumb.getHeight(),
+                              juce::RectanglePlacement::centred, false);
+        }
+        else
+        {
+            g.setColour(juce::Colours::white.withAlpha(0.2f));
+            g.drawRect(thumb, 1);
+            g.setColour(juce::Colours::white.withAlpha(0.45f));
+            g.setFont(11.0f);
+            g.drawText("no image", thumb, juce::Justification::centred, false);
+        }
+
+        g.setColour(juce::Colours::white.withAlpha(0.1f));
+        g.drawHorizontalLine(getHeight() - 1, 0.0f, (float) getWidth());
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(8, 6);
+        area.removeFromLeft(98);
+
+        auto buttonArea = area.removeFromRight(96).withSizeKeepingCentre(84, 26);
+        installButton.setBounds(buttonArea);
+
+        area.removeFromRight(10);
+
+        nameLabel.setBounds(area.removeFromTop(area.getHeight() / 2));
+        sourceLabel.setBounds(area);
+    }
+
+    void markInstalled()
+    {
+        installButton.setButtonText("Installed");
+        installButton.setEnabled(false);
+        sourceLabel.setText(theme.sourceZip.existsAsFile() ? "Theme ZIP" : "Theme folder",
+                            juce::dontSendNotification);
+        sourceLabel.setColour(juce::Label::textColourId, juce::Colours::white.withAlpha(0.6f));
+    }
+
+    void markFailed(const juce::String& reason)
+    {
+        installButton.setButtonText("Failed");
+        installButton.setEnabled(false);
+        sourceLabel.setText(reason.isNotEmpty() ? reason : "Install failed.",
+                            juce::dontSendNotification);
+        sourceLabel.setColour(juce::Label::textColourId, juce::Colours::orange);
+    }
+
+    const themeInstallHelpers::FoundTheme& getTheme() const noexcept { return theme; }
+
+private:
+    themeInstallHelpers::FoundTheme theme;
+    juce::Label nameLabel;
+    juce::Label sourceLabel;
+    juce::TextButton installButton;
+    std::function<void(ThemeInstallRow&)> onInstall;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ThemeInstallRow)
+};
+
+// Content of the installer window: pick a folder, list what it holds, install.
+class ThemeInstallContent final : public juce::Component
+{
+public:
+    explicit ThemeInstallContent(std::function<void(const juce::String&)> installedCallback)
+        : onThemeInstalled(std::move(installedCallback))
+    {
+        scanButton.setButtonText("Scan Folder...");
+        scanButton.setTooltip("Choose a folder holding theme folders or theme ZIP files");
+        scanButton.onClick = [this] { chooseFolder(); };
+        addAndMakeVisible(scanButton);
+
+        folderLabel.setText("Pick a folder to scan for themes.", juce::dontSendNotification);
+        folderLabel.setJustificationType(juce::Justification::centredLeft);
+        folderLabel.setInterceptsMouseClicks(false, false);
+        addAndMakeVisible(folderLabel);
+
+        statusLabel.setText("Every theme needs an image named after it - e.g. \"My Theme.png\" - "
+                            "which is used as its preview.",
+                            juce::dontSendNotification);
+        statusLabel.setJustificationType(juce::Justification::centredLeft);
+        statusLabel.setFont(juce::Font(12.5f));
+        statusLabel.setColour(juce::Label::textColourId, juce::Colours::white.withAlpha(0.65f));
+        statusLabel.setInterceptsMouseClicks(false, false);
+        addAndMakeVisible(statusLabel);
+
+        viewport.setViewedComponent(&rowsComponent, false);
+        addAndMakeVisible(viewport);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(juce::Colour(0xff202428));
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(12);
+
+        auto top = area.removeFromTop(30);
+        scanButton.setBounds(top.removeFromLeft(120));
+        top.removeFromLeft(10);
+        folderLabel.setBounds(top);
+
+        area.removeFromTop(6);
+        statusLabel.setBounds(area.removeFromTop(34));
+        area.removeFromTop(6);
+
+        viewport.setBounds(area);
+
+        rowsComponent.setSize(juce::jmax(1, viewport.getWidth() - viewport.getScrollBarThickness()),
+                              juce::jmax(1, rowsComponent.rows.size() * ThemeInstallRow::rowHeight));
+    }
+
+private:
+    struct RowsComponent final : public juce::Component
+    {
+        juce::OwnedArray<ThemeInstallRow> rows;
+
+        void resized() override
+        {
+            auto area = getLocalBounds();
+
+            for (auto* row : rows)
+                row->setBounds(area.removeFromTop(ThemeInstallRow::rowHeight));
+        }
+    };
+
+    void chooseFolder()
+    {
+        folderChooser = std::make_unique<juce::FileChooser>("Scan for themes", lastScannedFolder, "", true);
+        juce::Component::SafePointer<ThemeInstallContent> safeThis(this);
+        folderChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                                   [safeThis](const juce::FileChooser& chooser)
+        {
+            if (safeThis == nullptr || ! chooser.getResult().isDirectory())
+                return;
+
+            safeThis->scanFolder(chooser.getResult());
+        });
+    }
+
+    void scanFolder(const juce::File& folder)
+    {
+        lastScannedFolder = folder;
+        rowsComponent.rows.clear();
+
+        const auto found = themeInstallHelpers::scanForThemes(folder);
+
+        for (const auto& theme : found)
+        {
+            auto* row = rowsComponent.rows.add(
+                new ThemeInstallRow(theme, [this](ThemeInstallRow& r) { installTheme(r); }));
+            rowsComponent.addAndMakeVisible(*row);
+        }
+
+        folderLabel.setText(folder.getFullPathName(), juce::dontSendNotification);
+
+        if (found.empty())
+        {
+            statusLabel.setText("No theme folders or theme ZIP files found in this folder.",
+                                juce::dontSendNotification);
+        }
+        else
+        {
+            statusLabel.setText(juce::String((int) found.size()) + " theme(s) found - click Install to add one to "
+                                + themeInstallHelpers::texturesDestination().getFullPathName(),
+                                juce::dontSendNotification);
+        }
+
+        resized();
+        rowsComponent.resized();
+    }
+
+    void installTheme(ThemeInstallRow& row)
+    {
+        juce::String error;
+
+        if (! themeInstallHelpers::install(row.getTheme(), error))
+        {
+            row.markFailed(error);
+            return;
+        }
+
+        row.markInstalled();
+
+        if (onThemeInstalled != nullptr)
+            onThemeInstalled(row.getTheme().name);
+    }
+
+    std::function<void(const juce::String&)> onThemeInstalled;
+    juce::TextButton scanButton;
+    juce::Label folderLabel;
+    juce::Label statusLabel;
+    RowsComponent rowsComponent;
+    juce::Viewport viewport;
+    std::unique_ptr<juce::FileChooser> folderChooser;
+    juce::File lastScannedFolder;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ThemeInstallContent)
+};
+
+class ThemeInstallWindow final : public juce::DocumentWindow
+{
+public:
+    explicit ThemeInstallWindow(std::function<void(const juce::String&)> onThemeInstalled)
+        : juce::DocumentWindow("Install Themes", juce::Colour(0xff202428), juce::DocumentWindow::closeButton)
+    {
+        setUsingNativeTitleBar(true);
+        setResizable(true, true);
+        setContentOwned(new ThemeInstallContent(std::move(onThemeInstalled)), true);
+        centreWithSize(640, 480);
+    }
+
+    void closeButtonPressed() override
+    {
+        setVisible(false);
+    }
+};
+
+// Quality (bitrate) choices, shared by the cog icon button menu and the
+// settings restore below.
+static const char* qualityNames[] = {
+    "Extra Low - approx 32kbps",
+    "Default - approx 64kbps",
+    "Better - approx 96kbps",
+    "High - approx 128kbps",
+    "Very High - approx 200kbps",
+    "Extra High - approx 300kbps"
+};
+
 NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p), intervalDisplay(p), userList(p)
 {
@@ -8593,22 +9578,29 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     };
     updateVoiceChatButtonColor();
 
-    bitrateSelector.addItem("Extra Low - approx 32kbps", 1);
-    bitrateSelector.addItem("Default - approx 64kbps", 2);
-    bitrateSelector.addItem("Better - approx 96kbps", 3);
-    bitrateSelector.addItem("High - approx 128kbps", 4);
-    bitrateSelector.addItem("Very High - approx 200kbps", 5);
-    bitrateSelector.addItem("Extra High - approx 300kbps", 6);
-    bitrateSelector.setSelectedId(2, juce::dontSendNotification); // ReaNINJAM default: approx 64 kbps
-    bitrateSelector.onChange = [this]
+    // Quality (bitrate) is picked from the cog+waveform icon button.
+    qualityButton.onClick = [this]
     {
-        const int bitrateValues[] = { 32, 64, 96, 128, 192, 256 };
-        int idx = bitrateSelector.getSelectedId() - 1;
-        if (idx >= 0 && idx < 6)
-            audioProcessor.setLocalBitrate(bitrateValues[idx]);
+        juce::PopupMenu menu;
+        for (int i = 0; i < 6; ++i)
+            menu.addItem(i + 1, qualityNames[i], true, selectedQualityId == i + 1);
+
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&qualityButton),
+                           [this](int result)
+                           {
+                               if (result < 1 || result > 6)
+                                   return;
+
+                               static const int bitrateValues[] = { 32, 64, 96, 128, 192, 256 };
+                               selectedQualityId = result;
+                               audioProcessor.setLocalBitrate(bitrateValues[result - 1]);
+                               qualityButton.setTooltip("Quality: " + juce::String(qualityNames[result - 1]));
+                           });
     };
-    addAndMakeVisible(bitrateSelector);
-    bitrateSelector.setTooltip("Quality");
+    addAndMakeVisible(qualityButton);
+    qualityButton.getProperties().set("iconGlyph", "cogwave");
+    qualityButton.setLookAndFeel(&iconGlyphLookAndFeel);
+    qualityButton.setTooltip("Quality: " + juce::String(qualityNames[selectedQualityId - 1]));
 
     addAndMakeVisible(midiRelayTargetSelector);
     midiRelayTargetSelector.setTooltip("Send MIDI/OSC");
@@ -9417,127 +10409,38 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     addAndMakeVisible(backgroundSelector);
     backgroundSelector.setTooltip("Skin");
     {
-        // Cache the texture directory scan so we only rescans when the
-        // directory has actually changed (files added/removed/modified).
-        // This avoids repeated findChildFiles calls on every GUI open.
-        struct TextureScanCache
-        {
-            juce::String texturesDirPath;
-            juce::int64 dirModificationTime = 0;
-            juce::Array<juce::File> cachedFiles;
-        };
-        static TextureScanCache scanCache;
-
-        juce::Array<juce::File> roots;
-        roots.add(juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-                      .getChildFile("NINJAMplus"));
-        roots.add(juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory());
-        {
-            const auto moduleFile = getThisModuleFile();
-            if (moduleFile.existsAsFile())
-                roots.addIfNotAlreadyThere(moduleFile.getParentDirectory());
-        }
-
-        juce::File texturesDir;
-        for (const auto& root : roots)
-        {
-            juce::File probe = root;
-            for (int i = 0; i < 8; ++i)
-            {
-                const juce::File a = probe.getChildFile("textures");
-                const juce::File b = probe.getChildFile("Resources").getChildFile("textures");
-                const juce::File c = probe.getParentDirectory().getChildFile("Resources").getChildFile("textures");
-                if (a.isDirectory()) { texturesDir = a; break; }
-                if (b.isDirectory()) { texturesDir = b; break; }
-                if (c.isDirectory()) { texturesDir = c; break; }
-                probe = probe.getParentDirectory();
-            }
-            if (texturesDir.isDirectory())
-                break;
-        }
-
-        // First-run seeding: if the shared per-user skins folder doesn't exist
-        // yet but a bundled copy was found, copy it into Documents\NINJAMplus so
-        // standalone and plug-in both read from the one canonical location and
-        // the package only needs to ship the textures once.
-        const juce::File userTexturesDir = roots.getFirst().getChildFile("textures");
-        if (texturesDir.isDirectory()
-            && texturesDir != userTexturesDir
-            && ! userTexturesDir.isDirectory())
-        {
-            std::thread([src = texturesDir, dst = userTexturesDir]() mutable
-            {
-                dst.getParentDirectory().createDirectory();
-                src.copyDirectoryTo(dst);
-            }).detach();
-        }
-
-        if (texturesDir.isDirectory())
-        {
-            const juce::int64 currentModTime = texturesDir.getLastModificationTime().toMilliseconds();
-            const bool cacheValid = scanCache.cachedFiles.size() > 0
-                && scanCache.texturesDirPath == texturesDir.getFullPathName()
-                && scanCache.dirModificationTime == currentModTime;
-
-            if (cacheValid)
-            {
-                // Reuse cached scan results — no directory I/O needed
-                textureFiles = scanCache.cachedFiles;
-                for (int i = 0; i < textureFiles.size(); ++i)
-                    backgroundSelector.addItem(textureFiles[i].getFileName(), i + 1);
-            }
-            else
-            {
-                // Rescan: list all theme subdirectories and check each for bg.*
-                auto dirs = texturesDir.findChildFiles(juce::File::findDirectories, false);
-                dirs.sort();
-                for (int i = 0; i < dirs.size(); ++i)
-                {
-                    if (dirs[i].getFileName().equalsIgnoreCase("Skin Template"))
-                        continue;
-                    auto bgFiles = dirs[i].findChildFiles(juce::File::findFiles, false, "bg.*");
-                    if (bgFiles.isEmpty()) continue;
-                    textureFiles.add(dirs[i]);
-                    backgroundSelector.addItem(dirs[i].getFileName(), textureFiles.size());
-                }
-                // Update cache
-                scanCache.texturesDirPath = texturesDir.getFullPathName();
-                scanCache.dirModificationTime = currentModTime;
-                scanCache.cachedFiles = textureFiles;
-            }
-        }
-        if (backgroundSelector.getNumItems() == 0)
-            backgroundSelector.addItem("Default", 1);
-
         // Determine which texture to select: saved preference > "Brushed Metal 1" > first item
-        auto popts = makeSettingsOptions();
         juce::String savedTexture;
         if (settingsFileReady)
         {
-            juce::PropertiesFile props(popts);
+            juce::PropertiesFile props(makeSettingsOptions());
             savedTexture = props.getValue("texture", "");
             abletonWindowSizePreset = juce::jlimit(0, 2, props.getIntValue("abletonWindowSizePreset", 1));
         }
 
-        int selectIdx = -1;
-        if (savedTexture.isNotEmpty())
-            for (int i = 0; i < textureFiles.size(); ++i)
-                if (textureFiles[i].getFileName() == savedTexture) { selectIdx = i; break; }
-        if (selectIdx < 0)
-            for (int i = 0; i < textureFiles.size(); ++i)
-                if (textureFiles[i].getFileName() == "Brushed Metal 1") { selectIdx = i; break; }
-        if (selectIdx < 0 && backgroundSelector.getNumItems() > 0)
-            selectIdx = 0;
-
-        if (selectIdx >= 0)
-            backgroundSelector.setSelectedId(backgroundSelector.getItemId(selectIdx), juce::dontSendNotification);
-
-        // Load the selected texture immediately
-        if (selectIdx >= 0 && selectIdx < textureFiles.size())
-            loadControlImages(textureFiles[selectIdx]);
+        rescanThemeList(savedTexture);
     }
+    backgroundSelector.onPreviewHover = [safe = juce::Component::SafePointer<NinjamVst3AudioProcessorEditor>(this)](const juce::String& themeName)
+    {
+        if (safe == nullptr)
+            return;
+
+        if (themeName.isNotEmpty())
+            safe->showThemeScreenshotPreview(themeName);
+        else
+            safe->hideThemeScreenshotPreviewIfMouseElsewhere();
+    };
+
+    backgroundSelector.onInstallRequested = [safe = juce::Component::SafePointer<NinjamVst3AudioProcessorEditor>(this)]
+    {
+        if (safe != nullptr)
+            safe->showThemeInstallWindow();
+    };
+
     backgroundSelector.onChange = [this]
     {
+        hideThemeScreenshotPreview();
+
         int idx = backgroundSelector.getSelectedItemIndex();
         if (idx >= 0 && idx < textureFiles.size())
         {
@@ -9716,6 +10619,10 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
     samplePadsWindow.reset();
     remoteUsersWindow.reset();
     aboutWindow.reset();
+    themeInstallWindow.reset();
+    backgroundSelector.onPreviewHover = nullptr;
+    backgroundSelector.onInstallRequested = nullptr;
+    themeScreenshotPreview.reset();
     disconnect();
     atButton.setLookAndFeel(nullptr);
     chatButton.setLookAndFeel(nullptr);
@@ -9729,6 +10636,208 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
 void NinjamVst3AudioProcessorEditor::setStandaloneOptionsMenuHandler(std::function<void(juce::Component*)> handler)
 {
     standaloneOptionsMenuHandler = handler;
+}
+
+void NinjamVst3AudioProcessorEditor::showThemeScreenshotPreview(const juce::String& themeName)
+{
+    if (themeName.isEmpty())
+    {
+        hideThemeScreenshotPreview();
+        return;
+    }
+
+    if (themeScreenshotPreview == nullptr)
+        themeScreenshotPreview = std::make_unique<ThemeScreenshotPreview>();
+
+    // Already showing this theme - don't resize and repaint on every mouse move.
+    if (themeScreenshotPreview->isVisible() && previewThemeName == themeName)
+        return;
+
+    previewThemeName = themeName;
+
+    juce::File themeFolder;
+
+    for (const auto& file : textureFiles)
+        if (file.getFileName() == themeName)
+        {
+            themeFolder = file;
+            break;
+        }
+
+    const auto screenshot = themeScreenshotHelpers::findScreenshot(themeName, themeFolder);
+    const auto image = screenshot.existsAsFile() ? themeScreenshotHelpers::loadImage(screenshot)
+                                                 : juce::Image{};
+
+    // Anchor to the popup list while it's open so the preview sits beside the
+    // list rather than the (narrower) picker, otherwise to the picker itself.
+    auto anchor = themeScreenshotHelpers::openMenuScreenBounds();
+
+    if (anchor.isEmpty())
+        anchor = backgroundSelector.getScreenBounds();
+
+    themeScreenshotPreview->showScreenshot(themeName, image, anchor);
+}
+
+void NinjamVst3AudioProcessorEditor::hideThemeScreenshotPreview()
+{
+    previewThemeName.clear();
+
+    if (themeScreenshotPreview != nullptr)
+        themeScreenshotPreview->hidePreview();
+}
+
+void NinjamVst3AudioProcessorEditor::hideThemeScreenshotPreviewIfMouseElsewhere()
+{
+    const auto mousePos = juce::Desktop::getInstance().getMainMouseSource()
+                              .getScreenPosition().roundToInt();
+
+    if (backgroundSelector.getScreenBounds().contains(mousePos))
+        return;
+
+    const auto menuBounds = themeScreenshotHelpers::openMenuScreenBounds();
+
+    if (!menuBounds.isEmpty() && menuBounds.contains(mousePos))
+        return;
+
+    hideThemeScreenshotPreview();
+}
+
+void NinjamVst3AudioProcessorEditor::showThemeInstallWindow()
+{
+    if (themeInstallWindow == nullptr)
+    {
+        themeInstallWindow = std::make_unique<ThemeInstallWindow>(
+            [safe = juce::Component::SafePointer<NinjamVst3AudioProcessorEditor>(this)](const juce::String&)
+            {
+                if (safe == nullptr)
+                    return;
+
+                // Keep whatever skin is currently applied selected while the
+                // freshly installed theme joins the list.
+                juce::String current;
+
+                const int idx = safe->backgroundSelector.getSelectedItemIndex();
+
+                if (idx >= 0 && idx < safe->textureFiles.size())
+                    current = safe->textureFiles[idx].getFileName();
+
+                safe->rescanThemeList(current, true);
+            });
+    }
+
+    themeInstallWindow->setVisible(true);
+    themeInstallWindow->toFront(true);
+}
+
+void NinjamVst3AudioProcessorEditor::rescanThemeList(const juce::String& preferTextureName, bool forceRescan)
+{
+    if (forceRescan)
+        textureScanCache.cachedFiles.clear();
+
+    juce::Array<juce::File> roots;
+    roots.add(juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                  .getChildFile("NINJAMplus"));
+    roots.add(juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory());
+    {
+        const auto moduleFile = getThisModuleFile();
+        if (moduleFile.existsAsFile())
+            roots.addIfNotAlreadyThere(moduleFile.getParentDirectory());
+    }
+
+    juce::File texturesDir;
+    for (const auto& root : roots)
+    {
+        juce::File probe = root;
+        for (int i = 0; i < 8; ++i)
+        {
+            const juce::File a = probe.getChildFile("textures");
+            const juce::File b = probe.getChildFile("Resources").getChildFile("textures");
+            const juce::File c = probe.getParentDirectory().getChildFile("Resources").getChildFile("textures");
+            if (a.isDirectory()) { texturesDir = a; break; }
+            if (b.isDirectory()) { texturesDir = b; break; }
+            if (c.isDirectory()) { texturesDir = c; break; }
+            probe = probe.getParentDirectory();
+        }
+        if (texturesDir.isDirectory())
+            break;
+    }
+
+    // First-run seeding: if the shared per-user skins folder doesn't exist
+    // yet but a bundled copy was found, copy it into Documents\NINJAMplus so
+    // standalone and plug-in both read from the one canonical location and
+    // the package only needs to ship the textures once.
+    const juce::File userTexturesDir = roots.getFirst().getChildFile("textures");
+    if (texturesDir.isDirectory()
+        && texturesDir != userTexturesDir
+        && ! userTexturesDir.isDirectory())
+    {
+        std::thread([src = texturesDir, dst = userTexturesDir]() mutable
+        {
+            dst.getParentDirectory().createDirectory();
+            src.copyDirectoryTo(dst);
+        }).detach();
+    }
+
+    textureFiles.clear();
+    backgroundSelector.clear(juce::dontSendNotification);
+
+    if (texturesDir.isDirectory())
+    {
+        const juce::int64 currentModTime = texturesDir.getLastModificationTime().toMilliseconds();
+        const bool cacheValid = ! forceRescan
+            && textureScanCache.cachedFiles.size() > 0
+            && textureScanCache.texturesDirPath == texturesDir.getFullPathName()
+            && textureScanCache.dirModificationTime == currentModTime;
+
+        if (cacheValid)
+        {
+            // Reuse cached scan results — no directory I/O needed
+            textureFiles = textureScanCache.cachedFiles;
+            for (int i = 0; i < textureFiles.size(); ++i)
+                backgroundSelector.addItem(textureFiles[i].getFileName(), i + 1);
+        }
+        else
+        {
+            // Rescan: list all theme subdirectories and check each for bg.*
+            auto dirs = texturesDir.findChildFiles(juce::File::findDirectories, false);
+            dirs.sort();
+            for (int i = 0; i < dirs.size(); ++i)
+            {
+                if (dirs[i].getFileName().equalsIgnoreCase("Skin Template"))
+                    continue;
+                auto bgFiles = dirs[i].findChildFiles(juce::File::findFiles, false, "bg.*");
+                if (bgFiles.isEmpty()) continue;
+                textureFiles.add(dirs[i]);
+                backgroundSelector.addItem(dirs[i].getFileName(), textureFiles.size());
+            }
+            // Update cache
+            textureScanCache.texturesDirPath = texturesDir.getFullPathName();
+            textureScanCache.dirModificationTime = currentModTime;
+            textureScanCache.cachedFiles = textureFiles;
+        }
+    }
+    if (backgroundSelector.getNumItems() == 0)
+        backgroundSelector.addItem("Default", 1);
+
+    // Last entry of the list opens the installer instead of picking a skin.
+    backgroundSelector.addItem("Install Theme...", ThemePreviewComboBox::installItemId);
+
+    int selectIdx = -1;
+    if (preferTextureName.isNotEmpty())
+        for (int i = 0; i < textureFiles.size(); ++i)
+            if (textureFiles[i].getFileName() == preferTextureName) { selectIdx = i; break; }
+    if (selectIdx < 0)
+        for (int i = 0; i < textureFiles.size(); ++i)
+            if (textureFiles[i].getFileName() == "Brushed Metal 1") { selectIdx = i; break; }
+    if (selectIdx < 0 && backgroundSelector.getNumItems() > 0)
+        selectIdx = 0;
+
+    if (selectIdx >= 0)
+        backgroundSelector.setSelectedId(backgroundSelector.getItemId(selectIdx), juce::dontSendNotification);
+
+    // Load the selected texture immediately
+    if (selectIdx >= 0 && selectIdx < textureFiles.size())
+        loadControlImages(textureFiles[selectIdx]);
 }
 
 void NinjamVst3AudioProcessorEditor::stopBackgroundVideoReader()
@@ -10084,11 +11193,10 @@ void NinjamVst3AudioProcessorEditor::resized()
     chatButton.setBounds(controlsRow.removeFromRight(80));
     controlsRow.removeFromRight(10);
     // Layout toggle + Auto Level now sit above the master strip, metronome
-    // controls in the footer, Options/? in the top row.
+    // controls in the footer, Options/? in the top row. The FX button lives on
+    // the master header row (between the layout toggle and Auto Level) and the
+    // NJ/host/codec status on the footer row, so nothing is left here.
     metronomeLabel.setBounds({});
-    fxButton.setBounds(controlsRow.removeFromLeft(70));
-    controlsRow.removeFromLeft(10);
-    tempoLabel.setBounds(controlsRow);
 
     area.removeFromTop(10);
 
@@ -10118,6 +11226,10 @@ void NinjamVst3AudioProcessorEditor::resized()
         metronomeMuteButton.setBounds(footerRow.removeFromLeft(30).reduced(1));
         footerRow.removeFromLeft(6);
         metronomeSlider.setBounds(footerRow.removeFromLeft(100).reduced(0, 3));
+        // NJ tempo / host tempo / codec status sits in the free space to the
+        // right of the metronome volume.
+        footerRow.removeFromLeft(12);
+        tempoLabel.setBounds(footerRow);
     }
 
     int numLocal = audioProcessor.getNumLocalChannels();
@@ -10148,24 +11260,43 @@ void NinjamVst3AudioProcessorEditor::resized()
     auto usersHeader = area.removeFromTop(26);
     area.removeFromTop(6); // breathing room between this row and the mixer below
     usersHeader.removeFromLeft(8);
-    // Above the master strip: layout (vertical/horizontal) toggle and Auto Level.
-    // Uses the same column split as the master strip below, so the layout
-    // toggle sits over the limiter fader and Auto Level over the master fader.
+    // Above the master strip: layout (vertical/horizontal) toggle, FX and
+    // Auto Level, spread evenly over the full width of the strip (layout
+    // flush left, Auto Level flush right, equal gaps in between).
     {
         auto masterHeader = usersHeader.removeFromRight(masterWidth).reduced(4, 0).withTrimmedTop(1);
-        masterHeader.removeFromRight(masterMeterWidth);
-        auto limiterCol = masterHeader.removeFromLeft(masterControlColumnWidth);
-        layoutButton.setBounds(limiterCol.withSizeKeepingCentre(40, limiterCol.getHeight()));
-        autoLevelButton.setBounds(masterHeader.reduced(2, 0));
+        const int headerX = masterHeader.getX();
+        const int headerY = masterHeader.getY();
+        const int headerW = masterHeader.getWidth();
+        const int headerH = masterHeader.getHeight();
+
+        const auto autoLevelFont = autoLevelButton.getLookAndFeel()
+                                       .getTextButtonFont(autoLevelButton, headerH);
+        const int autoLevelWidth = juce::jlimit(76, 90,
+            juce::GlyphArrangement::getStringWidthInt(autoLevelFont, autoLevelButton.getButtonText()) + 12);
+
+        // Auto Level keeps its full label and still runs to the right edge so it
+        // covers the area above the main peak meter (that strip is no longer
+        // reserved); the layout toggle and FX share out the rest with even gaps.
+        const int layoutWidth = 40;
+        const int gapSpace = headerW - layoutWidth - autoLevelWidth;
+        const int gap = juce::jmax(4, gapSpace / 5);
+        const int fxWidth = juce::jmax(24, gapSpace - gap * 2);
+
+        layoutButton.setBounds(headerX, headerY, layoutWidth, headerH);
+        fxButton.setBounds(headerX + layoutWidth + gap, headerY, fxWidth, headerH);
+        autoLevelButton.setBounds(headerX + headerW - autoLevelWidth, headerY, autoLevelWidth, headerH);
         usersHeader.removeFromRight(6);
     }
     // Left to right: Transmit, Monitor, Bitrate (quality), MIDI/OSC, Spread Outputs, Popout
     transmitButton.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
-    usersHeader.removeFromLeft(4);
+    usersHeader.removeFromLeft(10);
     localMonitorButton.setBounds(usersHeader.removeFromLeft(80).withTrimmedTop(2));
     usersHeader.removeFromLeft(10);
-    bitrateSelector.setBounds(usersHeader.removeFromLeft(120).withTrimmedTop(1));
-    usersHeader.removeFromLeft(6);
+    // Quality: compact cog+waveform icon (was a 120px combo box). The spare
+    // width is kept as slack so the controls to the right don't move.
+    qualityButton.setBounds(usersHeader.removeFromLeft(30).withTrimmedTop(1));
+    usersHeader.removeFromLeft(96);
     midiRelayTargetSelector.setBounds(usersHeader.removeFromLeft(130).withTrimmedTop(1));
     usersHeader.removeFromLeft(10);
     spreadOutputsButton.setBounds(usersHeader.removeFromLeft(118).withTrimmedTop(2));
@@ -10243,6 +11374,30 @@ void NinjamVst3AudioProcessorEditor::resized()
     int totalWidth = localInner.getWidth();
     int totalColumns = numLocal + (showSeparateVoiceChannel ? 1 : 0);
     int columnWidth = totalWidth / juce::jmax(1, totalColumns);
+
+    // Line the -/+ buttons up with the channel column underneath them: the
+    // pair spans the name/VST area of the right-hand column (meter excluded)
+    // so both of its edges line up with the controls below. Falls back to the
+    // right-anchored header position when the column is too narrow or when the
+    // buttons would collide with the header labels.
+    {
+        const int contentLeft = localInner.getRight() - columnWidth + meterWidth;
+        const int contentRight = localInner.getRight();
+        const int leftLimit = juce::jmax(localChordLabel.getRight() + 4, autoTuneArea.getRight() + 2);
+        const int rightLimit = showSeparateVoiceChannel ? localArea.getRight() : voiceToggleArea.getX();
+        const int alignedLeft = juce::jmax(contentLeft, leftLimit);
+        const int alignedRight = juce::jmin(contentRight, rightLimit);
+        const int pairWidth = alignedRight - alignedLeft;
+
+        if (pairWidth >= 48)
+        {
+            const int half = pairWidth / 2;
+            const auto oldBounds = removeLocalChannelButton.getBounds();
+            removeLocalChannelButton.setBounds(alignedLeft, oldBounds.getY(), half, oldBounds.getHeight());
+            addLocalChannelButton.setBounds(alignedLeft + half, oldBounds.getY(),
+                                            pairWidth - half, oldBounds.getHeight());
+        }
+    }
 
     voiceChannelNameLabel.setVisible(showSeparateVoiceChannel);
     voiceChatButton.setVisible(true);
@@ -12062,7 +13217,8 @@ void NinjamVst3AudioProcessorEditor::loadPersistentSettingsFromDisk()
     for (int i = 0; i < 6; ++i)
         if (bitrates[i] == savedBitrate)
             selectedBitrateId = i + 1;
-    bitrateSelector.setSelectedId(selectedBitrateId, juce::dontSendNotification);
+    selectedQualityId = selectedBitrateId;
+    qualityButton.setTooltip("Quality: " + juce::String(qualityNames[selectedQualityId - 1]));
 
     const auto restoredSyncMode = audioProcessor.getSyncMode();
     if (restoredSyncMode != NinjamVst3AudioProcessor::SyncMode::off)
