@@ -4408,20 +4408,6 @@ static int computeHostIntervalPhasePositionSamples(const juce::AudioPlayHead::Cu
     return normaliseSignedIntervalPosition((int)std::llround(beatPhase * samplesPerBeat), intervalLength);
 }
 
-static int shortestIntervalPhaseError(int targetPosition, int currentPosition, int intervalLength)
-{
-    if (intervalLength <= 0)
-        return 0;
-
-    int error = targetPosition - currentPosition;
-    const int halfLength = intervalLength / 2;
-    if (error > halfLength)
-        error -= intervalLength;
-    else if (error < -halfLength)
-        error += intervalLength;
-    return error;
-}
-
 static std::chrono::microseconds getNextLinkQuantumTime(
     const ableton::LinkAudio::SessionState& sessionState,
     std::chrono::microseconds fromTime,
@@ -21025,39 +21011,14 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
         const juce::ScopedTryLock lifecycleLock(ninjamAudioLifecycleLock);
         if (lifecycleLock.isLocked())
         {
-            if (syncModeAtBlock == SyncMode::host
-                && gotHostPosition
-                && hostInfoAtBlock.isPlaying
-                && hostWasPlaying.load()
-                && !gateForSync)
-            {
-                int currentPosition = 0;
-                int intervalLength = 0;
-                ninjamClient.GetPosition(&currentPosition, &intervalLength);
-                const int hostPhasePosition = computeHostIntervalPhasePositionSamples(hostInfoAtBlock,
-                                                                                      getSampleRate(),
-                                                                                      ninjamClient.GetBPI(),
-                                                                                      intervalLength);
-                if (hostPhasePosition >= 0)
-                {
-                    const int targetPosition = normaliseSignedIntervalPosition(
-                        hostPhasePosition + syncHostPhaseOffsetSamples.load(),
-                        intervalLength);
-                    const int phaseError = shortestIntervalPhaseError(targetPosition, currentPosition, intervalLength);
-                    const int correctionThreshold = juce::jmax(64, (int)std::llround(getSampleRate() * 0.0015));
-                    const int maxCorrectionPerBlock = juce::jmax(correctionThreshold * 2,
-                                                                 (int)std::llround(getSampleRate() * 0.025));
-                    const int maxTrustedError = juce::jmax(maxCorrectionPerBlock,
-                                                           (int)std::llround(getSampleRate() * 0.5));
-
-                    if (std::abs(phaseError) >= correctionThreshold
-                        && std::abs(phaseError) <= maxTrustedError)
-                    {
-                        const int correction = juce::jlimit(-maxCorrectionPerBlock, maxCorrectionPerBlock, phaseError);
-                        ninjamClient.SetTransportPosition(currentPosition + correction);
-                    }
-                }
-            }
+            // Host sync aligns the interval phase once at transport start
+            // (primeSyncTransportStart) and then free-runs, matching stock
+            // NINJAM and JamTaba: the transport is never repositioned
+            // mid-interval, because shifting the decode read position while
+            // audio is playing is heard as a slip and only masks itself at
+            // the next interval boundary (the "drifts, then snaps back"
+            // symptom). A host seek or tempo mismatch after start is ignored
+            // rather than fought with per-block jumps.
             ninjamClient.GetPosition(&metronomeTransportStartPosition, &metronomeTransportLength);
             metronomeTransportBpi = juce::jmax(1, ninjamClient.GetBPI());
             ninjamClient.AudioProc(engineInputs, engineInputChannels, outputs, actualOutputChannels, numSamples, (int)getSampleRate(), runMonitorOnly);
