@@ -945,20 +945,34 @@
             }
 
             let matchedUser = '';
+            let ambiguous = false;
             for (let i = 0; i < trackedUsers.length; i++) {
                 const candidate = trackedUsers[i];
                 if (normalizedLabel.indexOf(candidate) >= 0 || candidate.indexOf(normalizedLabel) >= 0) {
                     if (matchedUser && matchedUser !== candidate) {
-                        vdoState.lastResolveDiagnostic = 'ambiguous label ' + normalizedLabel;
-                        return '';
+                        ambiguous = true;
+                        break;
                     }
                     matchedUser = candidate;
                 }
             }
-            if (matchedUser) {
+            if (matchedUser && !ambiguous) {
                 vdoState.lastResolveSource = 'fuzzy-label';
+                return matchedUser;
             }
-            return matchedUser;
+            if (ambiguous) {
+                vdoState.lastResolveDiagnostic = 'ambiguous label ' + normalizedLabel + '; using label key';
+            }
+            // Never fail closed here. The OBS grid can only build tiles through
+            // this key, while trackedUsers is fed by /intervals, which stays
+            // empty until NINJAM timecodes arrive (or until VDO sync is stopped
+            // by the Zap transport). Resolving to '' therefore deadlocks the
+            // wall: no tracked users -> no key -> no camera target -> no tile,
+            // forever, even though the roster already knows the stream exists.
+            // The VDO label is the local user's NINJAM nick, so falling back to
+            // it produces the same key /intervals would have supplied.
+            vdoState.lastResolveSource = 'label-fallback';
+            return normalizedLabel;
         }
 
         function extractPeerLabel(data) {
