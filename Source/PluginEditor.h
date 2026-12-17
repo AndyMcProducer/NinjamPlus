@@ -1913,14 +1913,43 @@ public:
 
 // Draws an icon in place of a TextButton's text, keeping the default button
 // background so it matches the other buttons. The glyph comes from the button's
-// "iconGlyph" property: "cog", "cogwave" (cog with a waveform inside it), or
-// "popout" (text "Pop-in" draws the pop-in arrow).
+// "iconGlyph" property: "cog", "cogwave" (cog with a waveform inside it),
+// "popout" (text "Pop-in" draws the pop-in arrow), or "midiosc" (stacked MIDI
+// over OSC legend, which also supplies its own plate background).
 class IconGlyphButtonLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
     void drawButtonBackground(juce::Graphics& g, juce::Button& button, const juce::Colour& bg,
                               bool highlighted, bool down) override
     {
+        // The MIDI/OSC tile is an engraved plate: dark panel inside a light
+        // frame, so the stacked label reads as a legend rather than as text on
+        // the standard button fill.
+        if (button.getProperties()["iconGlyph"].toString() == "midiosc")
+        {
+            auto bounds = button.getLocalBounds().toFloat().reduced(1.0f);
+            const float r = juce::jmin(bounds.getWidth(), bounds.getHeight()) * 0.26f;
+
+            g.setColour(juce::Colour::fromRGB(26, 34, 43));
+            g.fillRoundedRectangle(bounds, r);
+
+            if (highlighted && !down)
+            {
+                g.setColour(juce::Colours::white.withAlpha(0.10f));
+                g.fillRoundedRectangle(bounds, r);
+            }
+            if (down)
+            {
+                g.setColour(juce::Colours::black.withAlpha(0.28f));
+                g.fillRoundedRectangle(bounds, r);
+            }
+
+            g.setColour(button.isEnabled() ? juce::Colour::fromRGB(200, 205, 210)
+                                           : juce::Colour::fromRGB(200, 205, 210).withAlpha(0.45f));
+            g.drawRoundedRectangle(bounds.reduced(0.75f), r, 1.5f);
+            return;
+        }
+
         juce::LookAndFeel::getDefaultLookAndFeel().drawButtonBackground(g, button, bg, highlighted, down);
     }
 
@@ -1931,6 +1960,13 @@ public:
                                                                 : juce::TextButton::textColourOffId)
                           .withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.5f);
         auto b = button.getLocalBounds().toFloat();
+
+        if (glyph == "midiosc")
+        {
+            drawMidiOsc(g, b.reduced(b.getWidth() * 0.10f, b.getHeight() * 0.06f), colour);
+            return;
+        }
+
         const float size = juce::jmin(b.getWidth(), b.getHeight()) * 0.62f;
         auto box = juce::Rectangle<float>(size, size).withCentre(b.getCentre());
 
@@ -1943,6 +1979,33 @@ public:
     }
 
 private:
+    // Stacked MIDI over OSC with a rule between them (the MIDI/OSC tile).
+    static void drawMidiOsc(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+    {
+        const float w = box.getWidth();
+        const float h = box.getHeight();
+        if (w <= 1.0f || h <= 1.0f)
+            return;
+
+        const float ruleY = box.getCentreY();
+        const float half = (h - 2.0f) * 0.5f;
+        const float textH = juce::jmax(5.0f, half - 0.5f);
+
+        g.setColour(colour);
+        g.setFont(juce::Font(textH, juce::Font::bold));
+
+        const auto top = juce::Rectangle<float>(box.getX(), box.getY(), w, half).toNearestInt();
+        const auto bottom = juce::Rectangle<float>(box.getX(), ruleY + 1.0f, w, half).toNearestInt();
+        g.drawFittedText("MIDI", top, juce::Justification::centred, 1, 0.75f);
+        g.drawFittedText("OSC", bottom, juce::Justification::centred, 1, 0.75f);
+
+        const float ruleW = w * 0.80f;
+        const float ruleT = juce::jmax(1.0f, h * 0.055f);
+        g.drawLine(box.getCentreX() - ruleW * 0.5f, ruleY,
+                   box.getCentreX() + ruleW * 0.5f, ruleY, ruleT);
+    }
+
+
     static void drawCog(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
     {
         const auto c = box.getCentre();

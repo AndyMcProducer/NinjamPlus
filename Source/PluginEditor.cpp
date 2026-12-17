@@ -9603,7 +9603,8 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     qualityButton.setTooltip("Quality: " + juce::String(qualityNames[selectedQualityId - 1]));
 
     addAndMakeVisible(midiRelayTargetSelector);
-    midiRelayTargetSelector.setTooltip("Send MIDI/OSC");
+    midiRelayTargetSelector.getProperties().set("iconGlyph", "midiosc");
+    midiRelayTargetSelector.setLookAndFeel(&iconGlyphLookAndFeel);
     midiRelayTargetSelector.onClick = [this] { showMidiRelayTargetMenu(); };
     refreshMidiRelayTargetSelector();
     addListener(this);
@@ -11293,12 +11294,14 @@ void NinjamVst3AudioProcessorEditor::resized()
     usersHeader.removeFromLeft(10);
     localMonitorButton.setBounds(usersHeader.removeFromLeft(80).withTrimmedTop(2));
     usersHeader.removeFromLeft(10);
-    // Quality: compact cog+waveform icon (was a 120px combo box). The spare
-    // width is kept as slack so the controls to the right don't move.
+    // Quality: compact cog+waveform icon (was a 120px combo box).
     qualityButton.setBounds(usersHeader.removeFromLeft(30).withTrimmedTop(1));
-    usersHeader.removeFromLeft(96);
-    midiRelayTargetSelector.setBounds(usersHeader.removeFromLeft(130).withTrimmedTop(1));
-    usersHeader.removeFromLeft(10);
+    // MIDI/OSC sits hard against the cog as a stacked MIDI/OSC plate.
+    usersHeader.removeFromLeft(4);
+    midiRelayTargetSelector.setBounds(usersHeader.removeFromLeft(34).withTrimmedTop(1));
+    // The slack that used to precede the MIDI/OSC control now follows it, so
+    // Spread Outputs and the channel count stay exactly where they were.
+    usersHeader.removeFromLeft(198);
     spreadOutputsButton.setBounds(usersHeader.removeFromLeft(118).withTrimmedTop(2));
     usersHeader.removeFromLeft(6);
     maxChannelsLabel.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
@@ -14226,33 +14229,27 @@ void NinjamVst3AudioProcessorEditor::refreshMidiRelayTargetSelector()
 {
     const juce::String selectedTarget = audioProcessor.getMidiRelayTarget();
     const juce::String trimmed = selectedTarget.trim();
-    if (trimmed.isEmpty() || trimmed == "*")
+    juce::String targetLabel = "All";
+
+    if (trimmed.isNotEmpty() && trimmed != "*")
     {
-        midiRelayTargetSelector.setButtonText("MIDI/OSC->All");
-        return;
+        juce::StringArray parts;
+        parts.addTokens(trimmed, ",", "");
+        parts.trim();
+        parts.removeEmptyStrings();
+
+        if (parts.size() == 1)
+            targetLabel = parts[0];
+        else if (parts.size() == 2)
+            targetLabel = parts[0] + "," + parts[1];
+        else if (parts.size() > 2)
+            targetLabel = juce::String(parts.size()) + " users";
     }
 
-    juce::StringArray parts;
-    parts.addTokens(trimmed, ",", "");
-    parts.trim();
-    parts.removeEmptyStrings();
-
-    if (parts.isEmpty())
-    {
-        midiRelayTargetSelector.setButtonText("MIDI/OSC->All");
-        return;
-    }
-    if (parts.size() == 1)
-    {
-        midiRelayTargetSelector.setButtonText("MIDI/OSC->" + parts[0]);
-        return;
-    }
-    if (parts.size() == 2)
-    {
-        midiRelayTargetSelector.setButtonText("MIDI/OSC->" + parts[0] + "," + parts[1]);
-        return;
-    }
-    midiRelayTargetSelector.setButtonText("MIDI/OSC->" + juce::String(parts.size()) + " users");
+    // The tile only paints the MIDI/OSC legend, so the live target rides in the
+    // tooltip rather than on the button face.
+    midiRelayTargetSelector.setButtonText("MIDI/OSC->" + targetLabel);
+    midiRelayTargetSelector.setTooltip("Send MIDI/OSC to " + targetLabel + " - click to change");
 }
 
 void NinjamVst3AudioProcessorEditor::showMidiRelayTargetMenu()
