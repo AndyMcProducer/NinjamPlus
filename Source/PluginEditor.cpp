@@ -9614,6 +9614,7 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
                 break;
 
     addAndMakeVisible(videoButton);
+    videoButton.setButtonText(""); // icon only, the label lives in the tooltip
     videoButton.getProperties().set("iconGlyph", "videocam");
     videoButton.setLookAndFeel(&iconGlyphLookAndFeel);
     videoButton.setTooltip("Video Room");
@@ -10398,6 +10399,11 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
 
     addAndMakeVisible(chatPopoutButton);
     chatPopoutButton.setButtonText("Popout");
+    // Same icon-only popout mark as the remote users popout button, so it can
+    // sit unobtrusively in the corner of the black chat area.
+    chatPopoutButton.getProperties().set("iconGlyph", "popout");
+    chatPopoutButton.setLookAndFeel(&iconGlyphLookAndFeel);
+    chatPopoutButton.setTooltip("Pop the chat out into a separate window (click again to dock)");
     chatPopoutButton.onClick = [this] { chatPopoutClicked(); };
 
     addAndMakeVisible(videoBgToggle);
@@ -10631,6 +10637,7 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
     atButton.setLookAndFeel(nullptr);
     chatButton.setLookAndFeel(nullptr);
     videoButton.setLookAndFeel(nullptr);
+    chatPopoutButton.setLookAndFeel(nullptr);
     samplePadsButton.setLookAndFeel(nullptr);
     metronomeMuteButton.setLookAndFeel(nullptr);
     optionsButton.setLookAndFeel(nullptr);
@@ -11291,12 +11298,12 @@ void NinjamVst3AudioProcessorEditor::resized()
         fxButton.setBounds(headerX + layoutWidth + gap, headerY, fxWidth, headerH);
         autoLevelButton.setBounds(headerX + headerW - autoLevelWidth, headerY, autoLevelWidth, headerH);
 
-        // Video Room then Chat, right-aligned on this same row and the same
-        // height as FX / Auto Level: they sit above the docked chat panel when
-        // it is open, otherwise tucked in against the master header.
+        // Video Room then Chat, icon-only and right-aligned on this same row
+        // at the height of FX / Auto Level: they sit above the docked chat
+        // panel when it is open, otherwise tucked in against the master header.
         const int stripRight = showDockedChat ? usersHeader.getRight() - 6 : headerX - 4;
-        const int videoW = 104;
-        const int chatW = 66;
+        const int videoW = 46;
+        const int chatW = 46;
         int stripX = stripRight;
         chatButton.setBounds(stripX - chatW, headerY, chatW, headerH);
         stripX -= chatW + 4;
@@ -11575,14 +11582,18 @@ void NinjamVst3AudioProcessorEditor::resized()
         atButton.setVisible(true);
         chatPopoutButton.setVisible(true);
 
-        // The band above the message list is as tall as the header row plus its
-        // gap, so the black chat area starts below the FX / Video Room / Chat
-        // row instead of cutting into it.
-        chatPopoutButton.setBounds(chatArea.removeFromTop(32).removeFromRight(70).reduced(0, 3));
-
+        // The message list runs to the top of the chat column now that the
+        // popout band is gone; its popout icon overlaps the top-right corner
+        // of the black area, exactly like the remote users popout button does
+        // in the centre column.
         auto chatInputArea = chatArea.removeFromBottom(30);
         chatArea.removeFromBottom(5);
         chatDisplay.setBounds(chatArea);
+
+        chatPopoutButton.setBounds(juce::Rectangle<int>(24, 22)
+                                        .withPosition(chatDisplay.getRight() - 24 - 4,
+                                                      chatDisplay.getY() + 4));
+        chatPopoutButton.toFront(false);
 
         sendButton.setBounds(chatInputArea.removeFromRight(26));
         chatInputArea.removeFromRight(1);
@@ -14864,7 +14875,7 @@ void NinjamVst3AudioProcessorEditor::updateChatButtonColor()
         chatButton.setColour(juce::TextButton::buttonOnColourId, on);
         chatButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
         chatButton.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
-        chatButton.setButtonText("Chat");
+        chatButton.setButtonText(""); // icon only, the label lives in the tooltip
         chatButton.setTooltip(chatPoppedOut ? "Chat is showing in popout window" : "Chat is showing");
     }
     else
@@ -14874,7 +14885,7 @@ void NinjamVst3AudioProcessorEditor::updateChatButtonColor()
         chatButton.setColour(juce::TextButton::buttonOnColourId, off);
         chatButton.setColour(juce::TextButton::textColourOnId, juce::Colours::lightgrey);
         chatButton.setColour(juce::TextButton::textColourOffId, juce::Colours::lightgrey);
-        chatButton.setButtonText("Chat");
+        chatButton.setButtonText(""); // icon only, the label lives in the tooltip
         chatButton.setTooltip("Open Chat");
     }
     chatButton.repaint();

@@ -1907,16 +1907,23 @@ public:
         g.setFont(juce::Font(fontSize, juce::Font::bold));
         juce::Colour tc = isOn ? juce::Colours::white : juce::Colours::white.withAlpha(0.30f);
 
-        // Speech bubble on the left, label in the space that remains.
+        // Speech bubble centred when the button carries no label, otherwise
+        // on the left with the label in the space that remains.
         auto textBounds = bounds;
         if (button.getProperties()["iconGlyph"].toString() == "speech")
         {
             const float h = (float) bounds.getHeight();
             const float iconSize = juce::jmin(h * 0.66f, 18.0f);
-            const auto iconBox = juce::Rectangle<float>(iconSize, iconSize)
-                                     .withCentre({ bounds.getX() + h * 0.52f,
-                                                   (float) bounds.getCentreY() });
+            const bool iconOnly = button.getButtonText().isEmpty();
+            const juce::Point<float> centre = iconOnly
+                                                  ? juce::Point<float>((float) bounds.getCentreX(),
+                                                                       (float) bounds.getCentreY())
+                                                  : juce::Point<float>(bounds.getX() + h * 0.52f,
+                                                                       (float) bounds.getCentreY());
+            const auto iconBox = juce::Rectangle<float>(iconSize, iconSize).withCentre(centre);
             drawSpeechGlyph(g, iconBox, tc);
+            if (iconOnly)
+                return;
             textBounds = bounds.withTrimmedLeft((int) (h * 1.0f));
         }
 
@@ -2038,15 +2045,23 @@ public:
 
         if (glyph == "videocam" || glyph == "speech")
         {
-            // Icon on the left, label in the space that remains (Video Room).
+            // Icon only when the button carries no label, otherwise the icon
+            // sits on the left with the label in the space that remains.
             const float h = b.getHeight();
             const float iconSize = juce::jmin(h * 0.66f, 18.0f);
+            const bool iconOnly = button.getButtonText().isEmpty();
             const auto iconBox = juce::Rectangle<float>(iconSize, iconSize)
-                                     .withCentre({ b.getX() + h * 0.52f, b.getCentreY() });
+                                     .withCentre(iconOnly
+                                                     ? b.getCentre()
+                                                     : juce::Point<float>(b.getX() + h * 0.52f,
+                                                                          b.getCentreY()));
             if (glyph == "videocam")
                 drawVideoCamGlyph(g, iconBox, colour);
             else
                 drawSpeechGlyph(g, iconBox, colour);
+
+            if (iconOnly)
+                return;
 
             g.setColour(colour);
             g.setFont(juce::Font(juce::jmin(13.0f, h * 0.65f), juce::Font::bold));
