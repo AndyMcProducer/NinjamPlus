@@ -9614,6 +9614,8 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
                 break;
 
     addAndMakeVisible(videoButton);
+    videoButton.getProperties().set("iconGlyph", "videocam");
+    videoButton.setLookAndFeel(&iconGlyphLookAndFeel);
     videoButton.setTooltip("Video Room");
     videoButton.onClick = [this] { videoClicked(); };
 
@@ -9825,6 +9827,7 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     chatButton.setWantsKeyboardFocus(false);
     chatButton.setToggleState(true, juce::dontSendNotification);
     chatButton.setTooltip("Open Chat");
+    chatButton.getProperties().set("iconGlyph", "speech");
     chatButton.setLookAndFeel(&chatBtnLAF);
     chatButton.onClick = [this]
     {
@@ -10627,6 +10630,7 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
     disconnect();
     atButton.setLookAndFeel(nullptr);
     chatButton.setLookAndFeel(nullptr);
+    videoButton.setLookAndFeel(nullptr);
     samplePadsButton.setLookAndFeel(nullptr);
     metronomeMuteButton.setLookAndFeel(nullptr);
     optionsButton.setLookAndFeel(nullptr);
@@ -11178,39 +11182,32 @@ void NinjamVst3AudioProcessorEditor::resized()
 
     area.removeFromTop(4);
 
-    // Controls Row: layout, auto-level, metronome, tempo — chat+video buttons on the right
-    auto controlsRow = area.removeFromTop(30);
-    videoButton.setBounds(controlsRow.removeFromRight(100));
-    controlsRow.removeFromRight(5);
-    if (samplePadsButton.isVisible())
-    {
-        samplePadsButton.setBounds(controlsRow.removeFromRight(42));
-        controlsRow.removeFromRight(5);
-    }
-    else
-    {
-        samplePadsButton.setBounds({});
-    }
-    chatButton.setBounds(controlsRow.removeFromRight(80));
-    controlsRow.removeFromRight(10);
-    // Layout toggle + Auto Level now sit above the master strip, metronome
-    // controls in the footer, Options/? in the top row. The FX button lives on
-    // the master header row (between the layout toggle and Auto Level) and the
-    // NJ/host/codec status on the footer row, so nothing is left here.
-    metronomeLabel.setBounds({});
-
-    area.removeFromTop(10);
-
     // Keep chat state coherent: if the popout is not actually visible,
     // treat chat as docked when toggled on.
     if (chatPoppedOut && !chatPopoutOpenPending && (!chatWindow || !chatWindow->isVisible()))
         chatPoppedOut = false;
 
-    bool showDockedChat = chatButton.getToggleState() && !chatPoppedOut;
+    const bool showDockedChat = chatButton.getToggleState() && !chatPoppedOut;
+    // Reserving the docked chat BEFORE the users header keeps that header full
+    // width, so the FX / Auto Level / Video Room / Chat row runs right across
+    // the top of the chat panel instead of stopping at its left edge.
+    const int contentWidth = area.getWidth();
+    const int chatWidth = showDockedChat ? (int)(contentWidth * 0.20f) : 0;
+    const int chatReserve = chatWidth > 0 ? chatWidth + 10 : 0;
+
+    // Video Room and Chat used to sit in their own controls row above this
+    // one; that row is gone (the buttons live on the users header now) and the
+    // metronome controls are in the footer, so nothing is left here.
+    metronomeLabel.setBounds({});
+
+    // Users header first, then the chat column, then the footer: the chat
+    // panel therefore starts below the header row instead of cutting into it.
+    auto usersHeader = area.removeFromTop(26);
+    area.removeFromTop(6); // breathing room between this row and the mixer below
+
     juce::Rectangle<int> chatArea;
     if (showDockedChat)
     {
-        auto chatWidth = (int)(area.getWidth() * 0.20f);
         chatArea = area.removeFromRight(chatWidth);
         area.removeFromRight(10);
     }
@@ -11254,18 +11251,24 @@ void NinjamVst3AudioProcessorEditor::resized()
 
     // Take the users header from the FULL width before splitting into local/master/user.
     // This keeps Transmit, Monitor, bitrate, MIDI/OSC, Spread Outputs, and Popout controls
-    // at fixed positions regardless of how many local channels are added.
+    // at fixed positions regardless of how many local channels are added. The header was
+    // already carved further up (before the chat column), so only its left margin is
+    // trimmed here.
     const int masterWidth = 190;
     const int masterMeterWidth = 18;
     const int masterControlColumnWidth = 70;
-    auto usersHeader = area.removeFromTop(26);
-    area.removeFromTop(6); // breathing room between this row and the mixer below
+    const int contentX = usersHeader.getX();
     usersHeader.removeFromLeft(8);
     // Above the master strip: layout (vertical/horizontal) toggle, FX and
     // Auto Level, spread evenly over the full width of the strip (layout
-    // flush left, Auto Level flush right, equal gaps in between).
+    // flush left, Auto Level flush right, equal gaps in between). The strip
+    // sits left of the docked chat, so its x is computed rather than taken
+    // from the right edge of the header.
     {
-        auto masterHeader = usersHeader.removeFromRight(masterWidth).reduced(4, 0).withTrimmedTop(1);
+        auto masterHeader = juce::Rectangle<int>(contentX + contentWidth - chatReserve - masterWidth,
+                                                 usersHeader.getY(), masterWidth, usersHeader.getHeight())
+                                .reduced(4, 0)
+                                .withTrimmedTop(1);
         const int headerX = masterHeader.getX();
         const int headerY = masterHeader.getY();
         const int headerW = masterHeader.getWidth();
@@ -11287,7 +11290,22 @@ void NinjamVst3AudioProcessorEditor::resized()
         layoutButton.setBounds(headerX, headerY, layoutWidth, headerH);
         fxButton.setBounds(headerX + layoutWidth + gap, headerY, fxWidth, headerH);
         autoLevelButton.setBounds(headerX + headerW - autoLevelWidth, headerY, autoLevelWidth, headerH);
-        usersHeader.removeFromRight(6);
+
+        // Video Room then Chat, right-aligned on this same row and the same
+        // height as FX / Auto Level: they sit above the docked chat panel when
+        // it is open, otherwise tucked in against the master header.
+        const int stripRight = showDockedChat ? usersHeader.getRight() - 6 : headerX - 4;
+        const int videoW = 104;
+        const int chatW = 66;
+        int stripX = stripRight;
+        chatButton.setBounds(stripX - chatW, headerY, chatW, headerH);
+        stripX -= chatW + 4;
+        videoButton.setBounds(stripX - videoW, headerY, videoW, headerH);
+        stripX -= videoW + 4;
+        if (samplePadsButton.isVisible())
+            samplePadsButton.setBounds(stripX - 42, headerY, 42, headerH);
+        else
+            samplePadsButton.setBounds({});
     }
     // Left to right: Transmit, Monitor, Bitrate (quality), MIDI/OSC, Spread Outputs, Popout
     transmitButton.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
@@ -11557,7 +11575,10 @@ void NinjamVst3AudioProcessorEditor::resized()
         atButton.setVisible(true);
         chatPopoutButton.setVisible(true);
 
-        chatPopoutButton.setBounds(chatArea.removeFromTop(20).removeFromRight(70));
+        // The band above the message list is as tall as the header row plus its
+        // gap, so the black chat area starts below the FX / Video Room / Chat
+        // row instead of cutting into it.
+        chatPopoutButton.setBounds(chatArea.removeFromTop(32).removeFromRight(70).reduced(0, 3));
 
         auto chatInputArea = chatArea.removeFromBottom(30);
         chatArea.removeFromBottom(5);

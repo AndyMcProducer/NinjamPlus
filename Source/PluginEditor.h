@@ -1823,6 +1823,60 @@ public:
     }
 };
 
+// Video-camera and speech-bubble marks for the Video Room and Chat header
+// buttons. Shared by both text-button look-and-feels below so the two buttons
+// keep their own backgrounds while showing the same style of icon.
+inline void drawVideoCamGlyph(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+{
+    const float w = box.getWidth();
+    const float h = box.getHeight();
+    const float bodyW = w * 0.66f;
+    const float bodyTop = box.getY() + h * 0.17f;
+    const float bodyH = h * 0.66f;
+
+    juce::Path p;
+    p.addRoundedRectangle(box.getX(), bodyTop, bodyW, bodyH, h * 0.16f);
+    // Lens wedge flaring out to the right, taller than the body.
+    const float wx = box.getX() + bodyW - h * 0.06f;
+    p.startNewSubPath(wx, bodyTop + bodyH * 0.26f);
+    p.lineTo(box.getRight(), box.getY());
+    p.lineTo(box.getRight(), box.getBottom());
+    p.lineTo(wx, bodyTop + bodyH * 0.74f);
+    p.closeSubPath();
+
+    g.setColour(colour);
+    g.fillPath(p);
+}
+
+inline void drawSpeechGlyph(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+{
+    const float w = box.getWidth();
+    const float h = box.getHeight();
+    const float bubbleH = h * 0.78f;
+    const auto bubble = juce::Rectangle<float>(box.getX(), box.getY(), w, bubbleH);
+
+    // Bubble with the three dots punched out (even-odd winding).
+    juce::Path p;
+    p.addRoundedRectangle(bubble, bubbleH * 0.30f);
+    const float dotR = juce::jmax(0.6f, bubbleH * 0.085f);
+    const float dotY = bubble.getCentreY() + bubbleH * 0.04f;
+    for (int i = -1; i <= 1; ++i)
+        p.addEllipse(bubble.getCentreX() + (float) i * dotR * 3.0f - dotR,
+                     dotY - dotR, dotR * 2.0f, dotR * 2.0f);
+    p.setUsingNonZeroWinding(false);
+    g.setColour(colour);
+    g.fillPath(p);
+
+    // Tail at the bottom-left, filled separately so the overlap with the
+    // bubble simply merges instead of cancelling out under the even-odd rule.
+    juce::Path tail;
+    tail.startNewSubPath(bubble.getX() + w * 0.22f, bubble.getBottom() - bubbleH * 0.24f);
+    tail.lineTo(bubble.getX() + w * 0.13f, box.getBottom());
+    tail.lineTo(bubble.getX() + w * 0.44f, bubble.getBottom());
+    tail.closeSubPath();
+    g.fillPath(tail);
+}
+
 class ATButtonLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
@@ -1852,14 +1906,28 @@ public:
         float fontSize = juce::jmin(13.0f, (float)bounds.getHeight() * 0.65f);
         g.setFont(juce::Font(fontSize, juce::Font::bold));
         juce::Colour tc = isOn ? juce::Colours::white : juce::Colours::white.withAlpha(0.30f);
+
+        // Speech bubble on the left, label in the space that remains.
+        auto textBounds = bounds;
+        if (button.getProperties()["iconGlyph"].toString() == "speech")
+        {
+            const float h = (float) bounds.getHeight();
+            const float iconSize = juce::jmin(h * 0.66f, 18.0f);
+            const auto iconBox = juce::Rectangle<float>(iconSize, iconSize)
+                                     .withCentre({ bounds.getX() + h * 0.52f,
+                                                   (float) bounds.getCentreY() });
+            drawSpeechGlyph(g, iconBox, tc);
+            textBounds = bounds.withTrimmedLeft((int) (h * 1.0f));
+        }
+
         g.setColour(juce::Colours::black.withAlpha(0.75f));
         for (int dx = -1; dx <= 1; ++dx)
             for (int dy = -1; dy <= 1; ++dy)
                 if (dx != 0 || dy != 0)
-                    g.drawFittedText(button.getButtonText(), bounds.translated(dx, dy),
+                    g.drawFittedText(button.getButtonText(), textBounds.translated(dx, dy),
                                      juce::Justification::centred, 1);
         g.setColour(tc);
-        g.drawFittedText(button.getButtonText(), bounds, juce::Justification::centred, 1);
+        g.drawFittedText(button.getButtonText(), textBounds, juce::Justification::centred, 1);
     }
 };
 
@@ -1914,8 +1982,9 @@ public:
 // Draws an icon in place of a TextButton's text, keeping the default button
 // background so it matches the other buttons. The glyph comes from the button's
 // "iconGlyph" property: "cog", "cogwave" (cog with a waveform inside it),
-// "popout" (text "Pop-in" draws the pop-in arrow), or "midiosc" (stacked MIDI
-// over OSC legend, which also supplies its own plate background).
+// "popout" (text "Pop-in" draws the pop-in arrow), "midiosc" (stacked MIDI
+// over OSC legend, which also supplies its own plate background), or
+// "videocam"/"speech" (icon on the left with the button label beside it).
 class IconGlyphButtonLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
@@ -1964,6 +2033,26 @@ public:
         if (glyph == "midiosc")
         {
             drawMidiOsc(g, b.reduced(b.getWidth() * 0.10f, b.getHeight() * 0.06f), colour);
+            return;
+        }
+
+        if (glyph == "videocam" || glyph == "speech")
+        {
+            // Icon on the left, label in the space that remains (Video Room).
+            const float h = b.getHeight();
+            const float iconSize = juce::jmin(h * 0.66f, 18.0f);
+            const auto iconBox = juce::Rectangle<float>(iconSize, iconSize)
+                                     .withCentre({ b.getX() + h * 0.52f, b.getCentreY() });
+            if (glyph == "videocam")
+                drawVideoCamGlyph(g, iconBox, colour);
+            else
+                drawSpeechGlyph(g, iconBox, colour);
+
+            g.setColour(colour);
+            g.setFont(juce::Font(juce::jmin(13.0f, h * 0.65f), juce::Font::bold));
+            g.drawFittedText(button.getButtonText(),
+                             b.withTrimmedLeft(h * 1.0f).toNearestInt(),
+                             juce::Justification::centred, 1, 0.9f);
             return;
         }
 
