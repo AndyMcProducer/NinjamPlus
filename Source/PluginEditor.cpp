@@ -3284,6 +3284,15 @@ juce::String buildLinkAudioLocalInputLabel(NinjamVst3AudioProcessor& processor)
     return "Link In";
 }
 
+// The local input picker reads "I/O", so its tooltip carries the real answer.
+juce::String localInputPickerTooltip(juce::ComboBox& selector)
+{
+    const int index = selector.indexOfItemId(selector.getSelectedId());
+    const auto current = index >= 0 ? selector.getItemText(index) : juce::String();
+    return current.isNotEmpty() ? "Input: " + current + " (click to change)"
+                               : "Choose this channel's input";
+}
+
 juce::String buildSyncTooltip(NinjamVst3AudioProcessor::SyncMode syncMode, float compensationMs)
 {
     juce::String sourceLabel = "Host Transport";
@@ -8812,8 +8821,20 @@ void ThemePreviewComboBox::showPopup()
     if (!isEnabled())
         return;
 
-    juce::PopupMenu menu = *getRootMenu();
+    // The video-background switch rides at the top of the list with its own
+    // divider, so everything below it stays a pure skin list.
     const auto selectedId = getSelectedId();
+
+    juce::PopupMenu menu;
+    if (onVideoBgToggled != nullptr && isVideoBgEnabled != nullptr)
+    {
+        menu.addItem(videoBgItemId, "Video Background", true, isVideoBgEnabled());
+        menu.addSeparator();
+    }
+
+    juce::PopupMenu skinMenu = *getRootMenu();
+    for (juce::PopupMenu::MenuItemIterator skinIterator(skinMenu, true); skinIterator.next();)
+        menu.addItem(skinIterator.getItem());
 
     juce::PopupMenu::Options options = juce::PopupMenu::Options()
                                            .withTargetComponent(this)
@@ -8840,10 +8861,10 @@ void ThemePreviewComboBox::showPopup()
     {
         auto& item = iterator.getItem();
 
-        if (item.itemID != 0)
+        if (item.itemID != 0 && item.itemID != videoBgItemId)
             item.isTicked = (item.itemID == selectedId);
 
-        if (item.isSeparator || item.itemID == installItemId)
+        if (item.isSeparator || item.itemID == installItemId || item.itemID == videoBgItemId)
             continue;
         if (item.isSectionHeader)
             continue;
@@ -8865,6 +8886,16 @@ void ThemePreviewComboBox::showPopup()
 
         if (safeThis->onPreviewHover != nullptr)
             safeThis->onPreviewHover({});
+
+        // The video-background entry flips the switch - it never becomes the
+        // selected skin.
+        if (result == videoBgItemId)
+        {
+            if (safeThis->onVideoBgToggled != nullptr)
+                safeThis->onVideoBgToggled();
+
+            return;
+        }
 
         // The install entry doesn't change the selection - it opens the
         // installer window instead.
@@ -9553,9 +9584,14 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     addAndMakeVisible(transmitButton);
     transmitButton.setClickingTogglesState(true);
     transmitButton.onClick = [this] { transmitToggled(); };
+    transmitButton.setLookAndFeel(&transmitPillLAF);
     updateTransmitButtonColor();
 
     addAndMakeVisible(localMonitorButton);
+    localMonitorButton.setButtonText(""); // icon only, the label lives in the tooltip
+    localMonitorButton.getProperties().set("iconGlyph", "speaker");
+    localMonitorButton.setLookAndFeel(&iconGlyphLookAndFeel);
+    localMonitorButton.setTooltip("Monitor local audio (hear yourself)");
     localMonitorButton.setClickingTogglesState(true);
     localMonitorButton.onClick = [this]
     {
@@ -9865,12 +9901,23 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     maxChannelsLabel.setFont(juce::Font(13.0f));
     maxChannelsLabel.setJustificationType(juce::Justification::centredLeft);
 
+    // The plate must be added first: children paint in insertion order, so the
+    // caption and the two halves land on top of it.
+    addAndMakeVisible(channelStepperPlate);
+    addAndMakeVisible(channelStepperLabel);
+    channelStepperLabel.setJustificationType(juce::Justification::centred);
+    channelStepperLabel.setFont(juce::Font(10.0f, juce::Font::bold));
+    channelStepperLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    channelStepperLabel.setInterceptsMouseClicks(false, false);
+    channelStepperLabel.setTooltip("Local channels: use - and + to remove or add");
     addAndMakeVisible(addLocalChannelButton);
     addLocalChannelButton.setButtonText("+");
     addLocalChannelButton.setTooltip("Add Channel");
+    addLocalChannelButton.setLookAndFeel(&channelStepperLAF);
     addAndMakeVisible(removeLocalChannelButton);
     removeLocalChannelButton.setButtonText("-");
     removeLocalChannelButton.setTooltip("Remove Channel");
+    removeLocalChannelButton.setLookAndFeel(&channelStepperLAF);
     addAndMakeVisible(autoTuneButton);
     addAndMakeVisible(vst3RackButton);
     vst3RackButton.setEnabled(audioProcessor.isVst3HostingAvailable());
@@ -9878,6 +9925,10 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     vst3RackButton.onClick = [this] { showVst3RackWindow(); };
     vst3RackButton.setButtonText("VST");
     autoTuneButton.setButtonText("AT");
+    // Drawn as a musical note rather than as the letters "AT"; the label stays
+    // on the button so the tooltip and accessibility text still read "AT".
+    autoTuneButton.getProperties().set("iconGlyph", "note");
+    autoTuneButton.setLookAndFeel(&iconGlyphLookAndFeel);
     autoTuneButton.setTooltip("Auto-Tune (right-click for scale/key/quality)");
     autoTuneButton.setClickingTogglesState(true);
     autoTuneButton.setToggleState(audioProcessor.getAutoTuneEnabled(), juce::dontSendNotification);
@@ -10044,7 +10095,8 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
         {
             int left = pair * 2 + 1;
             int right = left + 1;
-            selector.addItem(juce::String(left) + "/" + juce::String(right), stereoBaseId + pair);
+            selector.addItem("In " + juce::String(left) + "/" + juce::String(right),
+                             stereoBaseId + pair);
         }
 
         const juce::String linkInputLabel = buildLinkAudioLocalInputLabel(audioProcessor);
@@ -10080,6 +10132,11 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
                 audioProcessor.setLocalChannelInput(i, 0);
             }
         }
+
+        // The picker reads "I/O"; the chosen input lives in the tooltip and on
+        // the tick in its popup list.
+        selector.setLookAndFeel(&inputPickerLAF);
+        selector.setTooltip(localInputPickerTooltip(selector));
 
         selector.onChange = [this, i]
         {
@@ -10118,8 +10175,39 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
         auto& modeSelector = localInputModeSelectors[(size_t)i];
         modeSelector.addItem("Mono", 1);
         modeSelector.addItem("Stereo", 2);
+        modeSelector.setLookAndFeel(&inputModeIconLAF);
+        modeSelector.setTooltip("Mono or stereo input for this channel - click to switch");
         modeSelector.setSelectedId(audioProcessor.isLocalChannelUsingLinkAudioInput(i) || currentInput < 0 ? 2 : 1,
                                    juce::dontSendNotification);
+        // The two halves act as buttons: switching rewrites the input index (a
+        // negative index encodes a stereo pair) and lets refreshLocalInputSelector
+        // move the input picker to match.
+        modeSelector.onChange = [this, i]
+        {
+            const bool wantStereo = localInputModeSelectors[(size_t)i].getSelectedId() == 2;
+            const bool isLink = audioProcessor.isLocalChannelUsingLinkAudioInput(i);
+            const int storedInput = audioProcessor.getLocalChannelInput(i);
+            const int totalInputs = juce::jmax(1, audioProcessor.getTotalNumInputChannels());
+            const int numPairs = totalInputs / 2;
+
+            if (wantStereo == (isLink || storedInput < 0))
+                return;
+
+            int monoInput = 0;
+            if (!isLink)
+                monoInput = storedInput >= 0 ? storedInput : juce::jmax(0, (-1 - storedInput) * 2);
+            monoInput = juce::jlimit(0, totalInputs - 1, monoInput);
+
+            const int newInput = wantStereo ? -1 - juce::jlimit(0, juce::jmax(0, numPairs - 1),
+                                                               monoInput / 2)
+                                            : monoInput;
+
+            audioProcessor.setLocalChannelUsesLinkAudioInput(i, false);
+            audioProcessor.setLocalChannelInput(i, newInput);
+            applyRemoteMidiRelaySelection(i, newInput);
+            refreshLocalInputSelector(i);
+            markPersistentSettingsDirty();
+        };
     }
 
     addAndMakeVisible(voiceChannelNameLabel);
@@ -10415,9 +10503,12 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
             loadControlImages(textureFiles[idx]);
         markPersistentSettingsDirty();
     };
+    // The toggle lives at the top of the skin list now, above the divider.
+    videoBgToggle.setVisible(false);
 
     addAndMakeVisible(backgroundSelector);
     backgroundSelector.setTooltip("Skin");
+    backgroundSelector.setLookAndFeel(&skinPickerLAF);
     {
         // Determine which texture to select: saved preference > "Brushed Metal 1" > first item
         juce::String savedTexture;
@@ -10445,6 +10536,20 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     {
         if (safe != nullptr)
             safe->showThemeInstallWindow();
+    };
+
+    // The video-background switch sits at the top of the skin list.
+    backgroundSelector.isVideoBgEnabled = [safe = juce::Component::SafePointer<NinjamVst3AudioProcessorEditor>(this)]
+    {
+        return safe != nullptr && safe->videoBgToggle.getToggleState();
+    };
+    backgroundSelector.onVideoBgToggled = [safe = juce::Component::SafePointer<NinjamVst3AudioProcessorEditor>(this)]
+    {
+        if (safe == nullptr)
+            return;
+        safe->videoBgToggle.setToggleState(!safe->videoBgToggle.getToggleState(),
+                                           juce::dontSendNotification);
+        safe->videoBgToggle.onClick(); // reloads the control images for the new state
     };
 
     backgroundSelector.onChange = [this]
@@ -10638,6 +10743,16 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
     chatButton.setLookAndFeel(nullptr);
     videoButton.setLookAndFeel(nullptr);
     chatPopoutButton.setLookAndFeel(nullptr);
+    transmitButton.setLookAndFeel(nullptr);
+    localMonitorButton.setLookAndFeel(nullptr);
+    backgroundSelector.setLookAndFeel(nullptr);
+    addLocalChannelButton.setLookAndFeel(nullptr);
+    removeLocalChannelButton.setLookAndFeel(nullptr);
+    for (auto& modeSelector : localInputModeSelectors)
+        modeSelector.setLookAndFeel(nullptr);
+    for (auto& inputSelector : localInputSelectors)
+        inputSelector.setLookAndFeel(nullptr);
+    autoTuneButton.setLookAndFeel(nullptr);
     samplePadsButton.setLookAndFeel(nullptr);
     metronomeMuteButton.setLookAndFeel(nullptr);
     optionsButton.setLookAndFeel(nullptr);
@@ -10995,8 +11110,8 @@ void NinjamVst3AudioProcessorEditor::paintOverChildren(juce::Graphics& g)
     };
 
     if (!(abletonHostEditor && !transmitButton.getToggleState()))
-        drawGlow(transmitButton, juce::Colour(0x5532cc60), juce::Colour(0x22154420));  // green
-    drawGlow(localMonitorButton, juce::Colour(0x55ff3232), juce::Colour(0x22441515));  // red
+        drawGlow(transmitButton, juce::Colour(0x5532cc60), juce::Colour(0x33ff3a3a));  // green on, red off
+    drawGlow(localMonitorButton, juce::Colour(0x55ff6a2a), juce::Colour(0x22454545));  // orange-red on, grey off
     drawGlow(autoLevelButton,    juce::Colour(0x55ffdd20), juce::Colour(0x22443a10));  // yellow
     drawGlow(limiterButton,      juce::Colour(0x55ff3232), juce::Colour(0x22441515));  // red
     drawGlow(layoutButton,       juce::Colour(0x5520c8e8), juce::Colour(0x220a3240));  // teal
@@ -11072,11 +11187,6 @@ void NinjamVst3AudioProcessorEditor::paintOverChildren(juce::Graphics& g)
         g.drawRoundedRectangle(r, 6.0f, 2.0f);
         g.setColour(juce::Colours::white.withAlpha(alpha * 0.45f));
         g.drawRoundedRectangle(r.expanded(1.5f), 7.0f, 1.0f);
-
-        // Keep the label glow in phase with the outline pulse.
-        g.setColour(juce::Colours::white.withAlpha(alpha));
-        g.setFont(getLookAndFeel().getTextButtonFont(transmitButton, transmitButton.getHeight()));
-        g.drawText(transmitButton.getButtonText(), transmitButton.getBounds(), juce::Justification::centred, false);
     }
 
     // During deferred resize (dragging the window edge in Ableton Live), show a placeholder
@@ -11150,17 +11260,14 @@ void NinjamVst3AudioProcessorEditor::resized()
     area.removeFromBottom(10);
 
     auto topRow = area.removeFromTop(30);
-    // Right side of top row (right to left): ?, options cog, online clock,
-    // texture / video-bg, record controls
+    // Right side of top row (right to left): ?, options cog, skin picker,
+    // record controls. The clock lives in the footer and the video-background
+    // switch lives at the top of the skin list.
     aboutButton.setBounds(topRow.removeFromRight(28));
     topRow.removeFromRight(4);
     optionsButton.setBounds(topRow.removeFromRight(32));
     topRow.removeFromRight(6);
-    onlineClockLabel.setBounds(topRow.removeFromRight(150));
-    topRow.removeFromRight(6);
     backgroundSelector.setBounds(topRow.removeFromRight(130));
-    topRow.removeFromRight(4);
-    videoBgToggle.setBounds(topRow.removeFromRight(80));
     topRow.removeFromRight(6);
     recordButton.setBounds(topRow.removeFromRight(56));
     topRow.removeFromRight(3);
@@ -11234,6 +11341,10 @@ void NinjamVst3AudioProcessorEditor::resized()
         // NJ tempo / host tempo / codec status sits in the free space to the
         // right of the metronome volume.
         footerRow.removeFromLeft(12);
+        // Online clock sits at the far right of the footer, under the master
+        // strip, so the top row is left for the connection controls.
+        footerRow.removeFromRight(8);
+        onlineClockLabel.setBounds(footerRow.removeFromRight(150));
         tempoLabel.setBounds(footerRow);
     }
 
@@ -11314,19 +11425,29 @@ void NinjamVst3AudioProcessorEditor::resized()
         else
             samplePadsButton.setBounds({});
     }
-    // Left to right: Transmit, Monitor, Bitrate (quality), MIDI/OSC, Spread Outputs, Popout
-    transmitButton.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
-    usersHeader.removeFromLeft(10);
-    localMonitorButton.setBounds(usersHeader.removeFromLeft(80).withTrimmedTop(2));
-    usersHeader.removeFromLeft(10);
+    // Left to right: Transmit, Monitor, Bitrate (quality), MIDI/OSC, Spread
+    // Outputs, Popout. The four leading controls are bunched together with
+    // the same small gap throughout so the row reads as one tidy group, and
+    // the cluster stays narrower than it was so nothing to its right moves.
+    const int transmitW = 52;
+    const int leadGap = 6;
+    transmitButton.setBounds(usersHeader.removeFromLeft(transmitW).withTrimmedTop(2));
+    usersHeader.removeFromLeft(leadGap);
+    localMonitorButton.setBounds(usersHeader.removeFromLeft(46).withTrimmedTop(2));
+    usersHeader.removeFromLeft(leadGap);
     // Quality: compact cog+waveform icon (was a 120px combo box).
     qualityButton.setBounds(usersHeader.removeFromLeft(30).withTrimmedTop(1));
-    // MIDI/OSC sits hard against the cog as a stacked MIDI/OSC plate.
-    usersHeader.removeFromLeft(4);
+    usersHeader.removeFromLeft(leadGap);
+    // MIDI/OSC sits next to the cog as a stacked MIDI/OSC plate.
     midiRelayTargetSelector.setBounds(usersHeader.removeFromLeft(34).withTrimmedTop(1));
     // The slack that used to precede the MIDI/OSC control now follows it, so
-    // Spread Outputs and the channel count stay exactly where they were.
-    usersHeader.removeFromLeft(198);
+    // Spread Outputs and the channel count stay exactly where they were: the
+    // leading cluster tightened, so the slack grows by exactly the same amount.
+    {
+        const int oldCluster = 70 + 10 + 80 + 10 + 30 + 4 + 34;
+        const int newCluster = transmitW + leadGap + 46 + leadGap + 30 + leadGap + 34;
+        usersHeader.removeFromLeft(juce::jmax(0, 198 + (oldCluster - newCluster)));
+    }
     spreadOutputsButton.setBounds(usersHeader.removeFromLeft(118).withTrimmedTop(2));
     usersHeader.removeFromLeft(6);
     maxChannelsLabel.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
@@ -11372,9 +11493,9 @@ void NinjamVst3AudioProcessorEditor::resized()
     juce::Rectangle<int> voiceToggleArea;
     if (!showSeparateVoiceChannel)
         voiceToggleArea = localHeader.removeFromRight(44);
-    // -/+ buttons anchored to the RIGHT edge, just left of voice toggle
-    auto addButtonArea = localHeader.removeFromRight(24);
-    auto removeButtonArea = localHeader.removeFromRight(24);
+    // CH / - / + stepper anchored to the RIGHT edge, just left of voice toggle.
+    // It occupies exactly the width the old pair of buttons had (48px).
+    auto stepperArea = localHeader.removeFromRight(48);
     // Auto-tune button to the left of -/+ buttons.
     // When only 1 local channel is available (e.g. server has limited channels),
     // the local area is too narrow for the AT button in the header. In that case
@@ -11387,8 +11508,6 @@ void NinjamVst3AudioProcessorEditor::resized()
         localHeader.removeFromRight(2);
         autoTuneArea = localHeader.removeFromRight(28);
     }
-    removeLocalChannelButton.setBounds(removeButtonArea);
-    addLocalChannelButton.setBounds(addButtonArea);
     autoTuneButton.setBounds(autoTuneArea);
     if (!showSeparateVoiceChannel)
         voiceChatButton.setBounds(voiceToggleArea.reduced(1, 0));
@@ -11418,13 +11537,19 @@ void NinjamVst3AudioProcessorEditor::resized()
         const int pairWidth = alignedRight - alignedLeft;
 
         if (pairWidth >= 48)
-        {
-            const int half = pairWidth / 2;
-            const auto oldBounds = removeLocalChannelButton.getBounds();
-            removeLocalChannelButton.setBounds(alignedLeft, oldBounds.getY(), half, oldBounds.getHeight());
-            addLocalChannelButton.setBounds(alignedLeft + half, oldBounds.getY(),
-                                            pairWidth - half, oldBounds.getHeight());
-        }
+            stepperArea = juce::Rectangle<int>(alignedLeft, stepperArea.getY(),
+                                               pairWidth, stepperArea.getHeight());
+    }
+
+    // Split the stepper into its caption and its two halves: CH | - | +.
+    {
+        const int captionW = juce::jlimit(16, 24, stepperArea.getWidth() / 3);
+        channelStepperPlate.captionWidth = captionW;
+        channelStepperPlate.setBounds(stepperArea);
+        channelStepperLabel.setBounds(stepperArea.removeFromLeft(captionW));
+        const int halfW = stepperArea.getWidth() / 2;
+        removeLocalChannelButton.setBounds(stepperArea.removeFromLeft(halfW));
+        addLocalChannelButton.setBounds(stepperArea);
     }
 
     voiceChannelNameLabel.setVisible(showSeparateVoiceChannel);
@@ -11487,14 +11612,25 @@ void NinjamVst3AudioProcessorEditor::resized()
         if (i == 0)
             vst3RackButton.setBounds(vstArea.reduced(1, 1));
         auto dbArea = col.removeFromBottom(16);
-        auto inputArea = col.removeFromBottom(20);
-        auto inputModeArea = col.removeFromBottom(20);
+        // The mono/stereo switch and the I/O picker share a single row on the
+        // channel strip, side by side above the level readout, with a couple
+        // of px between them so the pair reads as two separate buttons.
+        auto inputRow = col.removeFromBottom(20);
+        auto inputModeArea = inputRow.removeFromLeft(26);
+        inputRow.removeFromLeft(6);
+        auto inputArea = inputRow;
+        // A few px of air between the button row and the send knobs so the
+        // knobs don't sit on top of the buttons.
+        col.removeFromBottom(4);
         auto sendArea = col.removeFromBottom(34);
-        sendArea = sendArea.reduced(6, 0); // inset sides so knobs are closer together
-        auto revArea = sendArea.removeFromLeft(sendArea.getWidth() / 2);
+        // Inset the pair from the column edges and leave a gap between the two
+        // halves so the knobs and their captions don't crowd each other.
+        sendArea = sendArea.reduced(6, 0);
+        auto revArea = sendArea.removeFromLeft(juce::jmax(1, (sendArea.getWidth() - 6) / 2));
+        sendArea.removeFromLeft(6);
         auto dlyArea = sendArea;
-        auto revLabelArea = revArea.removeFromTop(7);
-        auto dlyLabelArea = dlyArea.removeFromTop(7);
+        auto revLabelArea = revArea.removeFromTop(10);
+        auto dlyLabelArea = dlyArea.removeFromTop(10);
         localFaders[(size_t)i].setBounds(col);
         localPeakMeters[(size_t)i].setBounds(meterArea);
         localInputSelectors[(size_t)i].setBounds(inputArea);
@@ -11515,16 +11651,18 @@ void NinjamVst3AudioProcessorEditor::resized()
         localDelaySendLabels[(size_t)i].setBounds(dlyLabelArea);
         localChannelPulseBounds[(size_t)i] = pulseBounds.expanded(1);
 
-        auto revKnobArea = revArea.expanded(1);
-        auto dlyKnobArea = dlyArea.expanded(1);
+        auto revKnobArea = revArea;
+        auto dlyKnobArea = dlyArea;
 
-        int revKnobSize = juce::jmin(24, juce::jmin(revKnobArea.getWidth(), revKnobArea.getHeight()));
-        int dlyKnobSize = juce::jmin(24, juce::jmin(dlyKnobArea.getWidth(), dlyKnobArea.getHeight()));
+        // Keep the knobs a couple of px clear of the captions above them.
+        const int knobBoxH = juce::jmax(1, revKnobArea.getHeight() - 2);
+        int revKnobSize = juce::jmin(24, juce::jmin(revKnobArea.getWidth(), knobBoxH));
+        int dlyKnobSize = juce::jmin(24, juce::jmin(dlyKnobArea.getWidth(), knobBoxH));
 
         juce::Rectangle<int> revKnobRect(0, 0, revKnobSize, revKnobSize);
         juce::Rectangle<int> dlyKnobRect(0, 0, dlyKnobSize, dlyKnobSize);
-        revKnobRect = revKnobRect.withCentre(revKnobArea.getCentre().translated(0, -2));
-        dlyKnobRect = dlyKnobRect.withCentre(dlyKnobArea.getCentre().translated(0, -2));
+        revKnobRect = revKnobRect.withCentre(revKnobArea.getCentre());
+        dlyKnobRect = dlyKnobRect.withCentre(dlyKnobArea.getCentre());
 
         localReverbSendKnobs[(size_t)i].setBounds(revKnobRect);
         localDelaySendKnobs[(size_t)i].setBounds(dlyKnobRect);
@@ -14420,7 +14558,7 @@ void NinjamVst3AudioProcessorEditor::refreshLocalInputSelector(int channel)
     {
         int left = pair * 2 + 1;
         int right = left + 1;
-        selector.addItem(juce::String(left) + "/" + juce::String(right), stereoBaseId + pair);
+        selector.addItem("In " + juce::String(left) + "/" + juce::String(right), stereoBaseId + pair);
     }
 
     const juce::String linkInputLabel = buildLinkAudioLocalInputLabel(audioProcessor);
@@ -14458,6 +14596,9 @@ void NinjamVst3AudioProcessorEditor::refreshLocalInputSelector(int channel)
     if (channel >= 0 && channel < NinjamVst3AudioProcessor::maxLocalChannels)
     localInputModeSelectors[(size_t)channel].setSelectedId(audioProcessor.isLocalChannelUsingLinkAudioInput(channel) || currentInput < 0 ? 2 : 1,
                                    juce::dontSendNotification);
+
+    // The picker itself reads "I/O", so keep the tooltip in step with the choice.
+    selector.setTooltip(localInputPickerTooltip(selector));
 }
 
 bool NinjamVst3AudioProcessorEditor::isSidechainInputActive() const
@@ -14893,45 +15034,33 @@ void NinjamVst3AudioProcessorEditor::updateChatButtonColor()
 
 void NinjamVst3AudioProcessorEditor::updateTransmitButtonColor()
 {
-    if (transmitButton.getToggleState())
-    {
-        juce::Colour on = juce::Colour::fromRGB(50, 200, 80);    // bright green when transmitting
-        transmitButton.setColour(juce::TextButton::buttonColourId,   on);
-        transmitButton.setColour(juce::TextButton::buttonOnColourId, on);
-        transmitButton.setColour(juce::TextButton::textColourOnId,  juce::Colours::black);
-        transmitButton.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
-        transmitButton.setTooltip({});
-    }
-    else
-    {
-        juce::Colour off = juce::Colour::fromRGB(12, 50, 18);    // dim green
-        transmitButton.setColour(juce::TextButton::buttonColourId,   off);
-        transmitButton.setColour(juce::TextButton::buttonOnColourId, off);
-        transmitButton.setColour(juce::TextButton::textColourOnId,  juce::Colours::grey);
-        transmitButton.setColour(juce::TextButton::textColourOffId, juce::Colours::grey);
-        transmitButton.setTooltip("Transmit is off, others won't hear you");
-    }
+    const bool on = transmitButton.getToggleState();
+
+    // ON/OFF pill: green while transmitting, red when muted, white label and
+    // power mark in both states (the mark leads the label when off).
+    transmitButton.setButtonText(on ? "ON" : "OFF");
+    transmitButton.setColour(juce::TextButton::buttonColourId,
+                             on ? juce::Colour::fromRGB(52, 190, 78)
+                                : juce::Colour::fromRGB(196, 46, 46));
+    transmitButton.setColour(juce::TextButton::buttonOnColourId,
+                             on ? juce::Colour::fromRGB(52, 190, 78)
+                                : juce::Colour::fromRGB(196, 46, 46));
+    transmitButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    transmitButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    transmitButton.setTooltip(on ? "Transmit is on, others can hear you"
+                                : "Transmit is off, others won't hear you");
     repaint();
 }
 
 void NinjamVst3AudioProcessorEditor::updateMonitorButtonColor()
 {
-    if (localMonitorButton.getToggleState())
-    {
-        juce::Colour on = juce::Colour::fromRGB(220, 55, 55);    // bright red when monitoring
-        localMonitorButton.setColour(juce::TextButton::buttonColourId,   on);
-        localMonitorButton.setColour(juce::TextButton::buttonOnColourId, on);
-        localMonitorButton.setColour(juce::TextButton::textColourOnId,  juce::Colours::white);
-        localMonitorButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
-    }
-    else
-    {
-        juce::Colour off = juce::Colour::fromRGB(60, 15, 15);    // dim red
-        localMonitorButton.setColour(juce::TextButton::buttonColourId,   off);
-        localMonitorButton.setColour(juce::TextButton::buttonOnColourId, off);
-        localMonitorButton.setColour(juce::TextButton::textColourOnId,  juce::Colours::grey);
-        localMonitorButton.setColour(juce::TextButton::textColourOffId, juce::Colours::grey);
-    }
+    // The speaker glyph carries the state - orangy red while monitoring,
+    // grey when off - so the plate keeps the theme's normal button fill.
+    const auto icon = localMonitorButton.getToggleState()
+                          ? juce::Colour::fromRGB(255, 106, 48)
+                          : juce::Colour::fromRGB(150, 150, 150);
+    localMonitorButton.setColour(juce::TextButton::textColourOnId, icon);
+    localMonitorButton.setColour(juce::TextButton::textColourOffId, icon);
     repaint();
 }
 
@@ -15136,14 +15265,20 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
     menu.addItem(41, "Midi Settings");
     menu.addItem(42, "Enable Chord Detection", true, audioProcessor.isChordDetectionEnabled());
     menu.addItem(46, "Enable Sample Pads / Looper", true, audioProcessor.isSamplePadsFeatureEnabled());
-    menu.addItem(48, "Mobile Hotspot Mode", true, audioProcessor.isMobileHotspotModeEnabled());
-    menu.addItem(63, "VDO TURN Mode", true, audioProcessor.isVdoTurnModeEnabled());
-    menu.addItem(64, "Show System/Log Messages", true, audioProcessor.isShowSystemChatLogsEnabled());
-    menu.addItem(58, "Tunnel SSH", true, audioProcessor.isSshTunnelEnabled());
-    menu.addItem(62, "Configure SSH Tunnel...");
     menu.addItem(49, "Automatically Reconnect", true, audioProcessor.isAutoReconnectEnabled());
     menu.addItem(43, "Ableton Link Audio");
     menu.addItem(57, "Change VDO Room...", audioProcessor.canChangeVdoRoomName(), false);
+
+    // Connection help: the workarounds that only matter when the network path
+    // needs a hand, kept together instead of scattered through the list.
+    {
+        juce::PopupMenu connectionMenu;
+        connectionMenu.addItem(48, "Mobile Hotspot Mode", true, audioProcessor.isMobileHotspotModeEnabled());
+        connectionMenu.addItem(63, "VDO TURN Mode", true, audioProcessor.isVdoTurnModeEnabled());
+        connectionMenu.addItem(58, "Tunnel SSH", true, audioProcessor.isSshTunnelEnabled());
+        connectionMenu.addItem(62, "Configure SSH Tunnel...");
+        menu.addSubMenu("Connection Help", connectionMenu);
+    }
 
     // DPI scaling submenu
     {
@@ -15184,8 +15319,12 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
         menu.addSubMenu("Spread Output Start Pair", spreadStartPairMenu);
     }
 
-    menu.addSubMenu("Metronome Sound", metronomeSoundMenu);
-    menu.addSubMenu("Metronome Output", metronomeOutputMenu);
+    {
+        juce::PopupMenu metronomeMenu;
+        metronomeMenu.addSubMenu("Metronome Sound", metronomeSoundMenu);
+        metronomeMenu.addSubMenu("Metronome Output", metronomeOutputMenu);
+        menu.addSubMenu("Metronome", metronomeMenu);
+    }
     menu.addSubMenu("Transport Sync Source", syncSourceMenu);
     if (isAbletonLiveHost() && !audioProcessor.isStandaloneWrapper())
     {
@@ -15261,12 +15400,6 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
             if (result == 63)
             {
                 audioProcessor.setVdoTurnModeEnabled(!audioProcessor.isVdoTurnModeEnabled());
-                markPersistentSettingsDirty();
-                return;
-            }
-            if (result == 64)
-            {
-                audioProcessor.setShowSystemChatLogsEnabled(!audioProcessor.isShowSystemChatLogsEnabled());
                 markPersistentSettingsDirty();
                 return;
             }

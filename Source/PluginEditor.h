@@ -1877,6 +1877,107 @@ inline void drawSpeechGlyph(juce::Graphics& g, juce::Rectangle<float> box, juce:
     g.fillPath(tail);
 }
 
+// Loudspeaker cabinet with two sound waves, for the Monitor button.
+inline void drawSpeakerGlyph(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+{
+    const float w = box.getWidth();
+    const float h = box.getHeight();
+    const float x0 = box.getX();
+    const float y0 = box.getY();
+    const float coneRight = x0 + w * 0.46f;
+
+    juce::Path p;
+    // Cabinet on the left.
+    p.addRoundedRectangle(x0, y0 + h * 0.34f, w * 0.15f, h * 0.32f, h * 0.06f);
+    // Cone flaring out to the right.
+    p.startNewSubPath(x0 + w * 0.12f, y0 + h * 0.42f);
+    p.lineTo(coneRight, y0 + h * 0.14f);
+    p.lineTo(coneRight, y0 + h * 0.86f);
+    p.lineTo(x0 + w * 0.12f, y0 + h * 0.58f);
+    p.closeSubPath();
+
+    g.setColour(colour);
+    g.fillPath(p);
+
+    // Two arcs of sound leaving the cone.
+    const float stroke = juce::jmax(1.0f, h * 0.09f);
+    const float cy = box.getCentreY();
+    for (int i = 1; i <= 2; ++i)
+    {
+        const float r = w * (0.17f + 0.15f * (float) i);
+        juce::Path arc;
+        // JUCE measures arc angles clockwise from 12 o'clock, so centring on
+        // 3 o'clock (halfPi) and sweeping +/-0.85 rad draws the wave to the
+        // right of the cone as a ")" instead of arcing over the top.
+        arc.addCentredArc(coneRight, cy, r, r, 0.0f,
+                          juce::MathConstants<float>::halfPi - 0.85f,
+                          juce::MathConstants<float>::halfPi + 0.85f, true);
+        g.strokePath(arc, juce::PathStrokeType(stroke,
+                                               juce::PathStrokeType::JointStyle::curved,
+                                               juce::PathStrokeType::EndCapStyle::rounded));
+    }
+}
+
+// Power mark: a broken ring with a bar through the gap, for the ON/OFF pill.
+inline void drawPowerGlyph(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+{
+    const float r = juce::jmin(box.getWidth(), box.getHeight()) * 0.5f;
+    if (r <= 0.5f)
+        return;
+
+    const auto c = box.getCentre();
+    const float stroke = juce::jmax(1.1f, r * 0.30f);
+    const float ringR = r - stroke * 0.5f;
+    const float gap = 0.62f; // half-angle of the opening at the top
+
+    juce::Path p;
+    p.addCentredArc(c.x, c.y, ringR, ringR, 0.0f, gap,
+                    juce::MathConstants<float>::twoPi - gap, true);
+    p.startNewSubPath(c.x, c.y - r - stroke * 0.15f);
+    p.lineTo(c.x, c.y - ringR * 0.15f);
+
+    g.setColour(colour);
+    g.strokePath(p, juce::PathStrokeType(stroke, juce::PathStrokeType::JointStyle::curved,
+                                         juce::PathStrokeType::EndCapStyle::rounded));
+}
+
+// Musical note: a tilted head with a stem and a flag, for the auto-tune chip.
+inline void drawNoteGlyph(juce::Graphics& g, juce::Rectangle<float> box, juce::Colour colour)
+{
+    const float w = box.getWidth();
+    const float h = box.getHeight();
+    if (w < 5.0f || h < 5.0f)
+        return;
+
+    const float x0 = box.getX();
+    const float y0 = box.getY();
+
+    g.setColour(colour);
+
+    // Note head, low and to the left, tilted the way a printed note leans.
+    const float headR = juce::jmin(w * 0.26f, h * 0.30f);
+    const float hx = x0 + w * 0.30f;
+    const float hy = y0 + h * 0.72f;
+    juce::Path head;
+    head.addEllipse(hx - headR, hy - headR * 0.76f, headR * 2.0f, headR * 1.52f);
+    head.applyTransform(juce::AffineTransform::rotation(-0.30f, hx, hy));
+    g.fillPath(head);
+
+    // Stem rising off the right-hand edge of the head.
+    const float stemW = juce::jmax(1.0f, w * 0.10f);
+    const float stemX = hx + headR * 0.66f;
+    const float topY = y0 + h * 0.14f;
+    g.fillRect(juce::Rectangle<float>(stemX - stemW, topY, stemW, hy - topY));
+
+    // Flag flicking out to the right and tapering back onto the stem.
+    juce::Path flag;
+    flag.startNewSubPath(stemX, topY);
+    flag.quadraticTo(x0 + w * 0.98f, y0 + h * 0.30f, x0 + w * 0.76f, y0 + h * 0.66f);
+    flag.quadraticTo(x0 + w * 0.86f, y0 + h * 0.38f, stemX, topY + h * 0.30f);
+    flag.closeSubPath();
+    g.fillPath(flag);
+}
+
 class ATButtonLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
@@ -2026,6 +2127,25 @@ public:
             return;
         }
 
+        // The auto-tune chip keeps the standard button colours but with tighter
+        // corners, so it reads as a square-ish chip instead of a pill.
+        if (button.getProperties()["iconGlyph"].toString() == "note")
+        {
+            auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
+            const float r = juce::jmin(4.0f, juce::jmin(bounds.getWidth(), bounds.getHeight()) * 0.25f);
+
+            auto base = bg.withMultipliedSaturation(button.hasKeyboardFocus(true) ? 1.3f : 0.9f)
+                          .withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.5f);
+            if (down || highlighted)
+                base = base.contrasting(down ? 0.2f : 0.05f);
+
+            g.setColour(base);
+            g.fillRoundedRectangle(bounds, r);
+            g.setColour(button.findColour(juce::ComboBox::outlineColourId));
+            g.drawRoundedRectangle(bounds, r, 1.0f);
+            return;
+        }
+
         juce::LookAndFeel::getDefaultLookAndFeel().drawButtonBackground(g, button, bg, highlighted, down);
     }
 
@@ -2043,22 +2163,35 @@ public:
             return;
         }
 
-        if (glyph == "videocam" || glyph == "speech")
+        if (glyph == "note")
+        {
+            // Icon only: the "AT" text stays on the button for the tooltip.
+            const float pad = juce::jmin(b.getWidth(), b.getHeight()) * 0.14f;
+            drawNoteGlyph(g, b.reduced(pad * 1.5f, pad), colour);
+            return;
+        }
+
+        if (glyph == "videocam" || glyph == "speech" || glyph == "speaker")
         {
             // Icon only when the button carries no label, otherwise the icon
             // sits on the left with the label in the space that remains.
             const float h = b.getHeight();
             const float iconSize = juce::jmin(h * 0.66f, 18.0f);
             const bool iconOnly = button.getButtonText().isEmpty();
-            const auto iconBox = juce::Rectangle<float>(iconSize, iconSize)
-                                     .withCentre(iconOnly
-                                                     ? b.getCentre()
-                                                     : juce::Point<float>(b.getX() + h * 0.52f,
-                                                                          b.getCentreY()));
+            // The loudspeaker is wider than it is tall, the others are square.
+            const auto iconBox = glyph == "speaker"
+                                     ? juce::Rectangle<float>(iconSize * 1.25f, iconSize)
+                                     : juce::Rectangle<float>(iconSize, iconSize);
+            const auto iconCentre = iconOnly
+                                       ? b.getCentre()
+                                       : juce::Point<float>(b.getX() + h * 0.52f, b.getCentreY());
+            const auto box = iconBox.withCentre(iconCentre);
             if (glyph == "videocam")
-                drawVideoCamGlyph(g, iconBox, colour);
+                drawVideoCamGlyph(g, box, colour);
+            else if (glyph == "speech")
+                drawSpeechGlyph(g, box, colour);
             else
-                drawSpeechGlyph(g, iconBox, colour);
+                drawSpeakerGlyph(g, box, colour);
 
             if (iconOnly)
                 return;
@@ -2071,7 +2204,10 @@ public:
             return;
         }
 
-        const float size = juce::jmin(b.getWidth(), b.getHeight()) * 0.62f;
+        // The popout mark (remote users and chat) is drawn at half the size
+        // of the other glyph buttons so it sits quietly in its corner.
+        const float size = juce::jmin(b.getWidth(), b.getHeight())
+                           * (glyph == "popout" ? 0.31f : 0.62f);
         auto box = juce::Rectangle<float>(size, size).withCentre(b.getCentre());
 
         if (glyph == "cog")
@@ -2205,6 +2341,266 @@ private:
     }
 };
 
+// ON/OFF pill for the Transmit button: green with the power mark on the
+// trailing side when transmitting, red with the mark leading when not.
+class TransmitPillLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawButtonBackground(juce::Graphics& g, juce::Button& button, const juce::Colour&,
+                              bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
+    {
+        auto b = button.getLocalBounds().toFloat().reduced(0.5f);
+        auto fill = button.findColour(juce::TextButton::buttonColourId)
+                        .withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.55f);
+
+        if (shouldDrawButtonAsDown || shouldDrawButtonAsHighlighted)
+            fill = fill.contrasting(shouldDrawButtonAsDown ? 0.18f : 0.06f);
+
+        const float r = b.getHeight() * 0.5f;
+        g.setColour(fill);
+        g.fillRoundedRectangle(b, r);
+        g.setColour(fill.brighter(0.40f).withAlpha(0.55f));
+        g.drawRoundedRectangle(b.reduced(0.5f), juce::jmax(1.0f, r - 0.5f), 1.0f);
+    }
+
+    void drawButtonText(juce::Graphics& g, juce::TextButton& button, bool, bool) override
+    {
+        const auto b = button.getLocalBounds().toFloat();
+        const float h = b.getHeight();
+        const bool on = button.getToggleState();
+        const auto tc = juce::Colours::white.withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.55f);
+
+        // The power mark trails the label when on and leads it when off.
+        const float iconSize = h * 0.56f;
+        const float pad = h * 0.20f;
+        auto textBox = b;
+        juce::Rectangle<float> iconBox(iconSize, iconSize);
+        if (on)
+        {
+            iconBox = iconBox.withCentre({ b.getRight() - pad - iconSize * 0.5f, b.getCentreY() });
+            textBox = b.withTrimmedRight((int) (iconSize + pad * 1.5f));
+        }
+        else
+        {
+            iconBox = iconBox.withCentre({ b.getX() + pad + iconSize * 0.5f, b.getCentreY() });
+            textBox = b.withTrimmedLeft((int) (iconSize + pad * 1.5f));
+        }
+
+        g.setColour(tc);
+        g.setFont(juce::Font(juce::jmin(13.0f, h * 0.58f), juce::Font::bold));
+        g.drawFittedText(button.getButtonText(), textBox.toNearestInt(),
+                         juce::Justification::centred, 1, 0.9f);
+        drawPowerGlyph(g, iconBox, tc);
+    }
+};
+
+// Hover/press shading for the halves of the channel stepper (CH / - / +). The
+// plate they sit in is painted by a child component underneath, so a half only
+// has to contribute its own highlight.
+class ChannelStepperHalfLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawButtonBackground(juce::Graphics& g, juce::Button& button, const juce::Colour&,
+                              bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
+    {
+        if (!shouldDrawButtonAsHighlighted && !shouldDrawButtonAsDown)
+            return;
+
+        g.setColour(shouldDrawButtonAsDown ? juce::Colours::black.withAlpha(0.32f)
+                                           : juce::Colours::white.withAlpha(0.09f));
+        g.fillRect(button.getLocalBounds());
+    }
+};
+
+// The skin picker always reads "Skin": the applied skin is obvious from the
+// window background and every name is in the list itself.
+class SkinPickerLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawComboBox(juce::Graphics& g, int width, int height, bool isButtonDown,
+                      int buttonX, int buttonY, int buttonW, int buttonH,
+                      juce::ComboBox& box) override
+    {
+        juce::LookAndFeel_V4::drawComboBox(g, width, height, isButtonDown,
+                                           buttonX, buttonY, buttonW, buttonH, box);
+
+        const auto textArea = juce::Rectangle<int>(0, 0, width, height)
+                                  .reduced(7, 0)
+                                  .withTrimmedRight(juce::jmax(6, buttonW - 8));
+        g.setColour(box.findColour(juce::ComboBox::textColourId));
+        g.setFont(getComboBoxFont(box));
+        g.drawText("Skin", textArea, juce::Justification::centredLeft, false);
+    }
+
+    void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
+    {
+        // The built-in label is hidden because drawComboBox paints "Skin".
+        juce::ignoreUnused(box);
+        label.setBounds(0, 0, 0, 0);
+    }
+
+    juce::PopupMenu::Options getOptionsForComboBoxPopupMenu(juce::ComboBox& box,
+                                                            juce::Label& label) override
+    {
+        // The label is zeroed above, so size the popup rows from the combo
+        // itself instead of the (now empty) label.
+        return LookAndFeel_V4::getOptionsForComboBoxPopupMenu(box, label)
+            .withStandardItemHeight(juce::jmax(1, box.getHeight()));
+    }
+};
+
+// Mono/stereo switch for a local channel: a combo box that behaves like two
+// buttons - the left half picks mono, the right half picks stereo - so the
+// two-state choice never needs a popup list.
+class InputModeToggle : public juce::ComboBox
+{
+public:
+    InputModeToggle() = default;
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        if (!isEnabled() || e.mods.isPopupMenu())
+            return;
+
+        // One button: a click flips between mono and stereo.
+        const int wantId = (getSelectedId() == 2) ? 1 : 2;
+        if (getSelectedId() != wantId)
+            setSelectedId(wantId, juce::sendNotificationAsync);
+        else
+            repaint();
+    }
+
+    void mouseUp(const juce::MouseEvent&) override {}
+    void mouseDrag(const juce::MouseEvent&) override {}
+};
+
+// The mono/stereo switch is ONE button whose glyph changes with the state: a
+// single circle for mono, and for stereo two circles overlapping side by
+// side - the same pair it always drew, now on one button.
+class InputModeIconLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawComboBox(juce::Graphics& g, int width, int height, bool, int, int, int, int,
+                      juce::ComboBox& box) override
+    {
+        const auto r = juce::Rectangle<int>(0, 0, width, height).toFloat().reduced(0.5f);
+        const auto bg      = box.findColour(juce::ComboBox::backgroundColourId);
+        const auto outline = box.findColour(juce::ComboBox::outlineColourId);
+        const auto text    = box.findColour(juce::ComboBox::textColourId);
+
+        g.setColour(bg);
+        g.fillRoundedRectangle(r, 4.0f);
+        g.setColour(outline);
+        g.drawRoundedRectangle(r, 4.0f, 1.0f);
+
+        const bool stereo  = box.getSelectedId() == 2;
+        const float cx     = r.getCentreX();
+        const float cy     = r.getCentreY();
+        const float stroke = juce::jmax(1.0f, r.getHeight() * 0.07f);
+
+        auto circle = [&](float px, float py, float rad)
+        {
+            g.drawEllipse(px - rad, py - rad, rad * 2.0f, rad * 2.0f, stroke);
+        };
+
+        g.setColour(text);
+
+        if (!stereo)
+        {
+            circle(cx, cy, r.getHeight() * 0.28f);
+        }
+        else
+        {
+            // Two O's overlapping side by side - the same pair it always drew.
+            const float rad = r.getHeight() * 0.22f;
+            const float dx  = rad * 0.78f;
+            circle(cx - dx, cy, rad);
+            circle(cx + dx, cy, rad);
+        }
+    }
+
+    void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
+    {
+        // The circles are drawn by drawComboBox instead of the text label.
+        juce::ignoreUnused(box);
+        label.setBounds(0, 0, 0, 0);
+    }
+};
+
+// The local input picker as a compact "I/O" button. The chosen input is shown
+// by the tick on the popup list (and by the tooltip), so the button never has
+// to squeeze "In 1/2" into a slot too narrow to hold it.
+class InputPickerLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
+    {
+        // "I/O" is drawn by drawComboBox instead of the text label.
+        juce::ignoreUnused(box);
+        label.setBounds(0, 0, 0, 0);
+    }
+
+    void drawComboBox(juce::Graphics& g, int width, int height, bool, int, int, int, int,
+                      juce::ComboBox& box) override
+    {
+        auto r = juce::Rectangle<int>(0, 0, width, height).toFloat().reduced(0.5f);
+        const auto bg      = box.findColour(juce::ComboBox::backgroundColourId);
+        const auto outline = box.findColour(juce::ComboBox::outlineColourId);
+        const auto text    = box.findColour(juce::ComboBox::textColourId);
+
+        g.setColour(bg);
+        g.fillRoundedRectangle(r, 3.0f);
+        g.setColour(outline);
+        g.drawRoundedRectangle(r, 3.0f, 1.0f);
+
+        // Chevron first, so the label gets whatever room is left.
+        const auto arrow = r.removeFromRight(juce::jmin(11.0f, r.getWidth() * 0.30f));
+        const float cy = arrow.getCentreY();
+        juce::Path p;
+        p.startNewSubPath(arrow.getX() + 3.0f, cy - 2.0f);
+        p.lineTo(arrow.getCentreX(), cy + 3.0f);
+        p.lineTo(arrow.getRight() - 3.0f, cy - 2.0f);
+        g.setColour(box.findColour(juce::ComboBox::arrowColourId)
+                        .withAlpha(box.isEnabled() ? 0.9f : 0.2f));
+        g.strokePath(p, juce::PathStrokeType(2.0f));
+
+        g.setColour(text);
+        g.setFont(juce::Font(juce::jmin(12.5f, r.getHeight() * 0.68f), juce::Font::bold));
+        g.drawFittedText("I/O", r.toNearestInt().reduced(2, 0),
+                         juce::Justification::centred, 1, 0.9f);
+    }
+};
+
+// Rounded plate behind the local-channel stepper: it owns the outline and the
+// two dividers, so the "CH" caption and the - / + halves just draw on top.
+class ChannelStepperPlate : public juce::Component
+{
+public:
+    int captionWidth = 16;
+
+    void paint(juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced(0.5f);
+        if (r.isEmpty())
+            return;
+
+        g.setColour(juce::Colour(0xe6202428));
+        g.fillRoundedRectangle(r, 5.0f);
+        g.setColour(juce::Colour(0xff48515a));
+        g.drawRoundedRectangle(r, 5.0f, 1.0f);
+
+        if (r.getWidth() <= (float) captionWidth + 8.0f)
+            return;
+
+        // Dividers after the caption and between the two halves.
+        g.setColour(juce::Colour(0xff48515a).withAlpha(0.75f));
+        const float capX = r.getX() + (float) captionWidth;
+        const float halfX = capX + (r.getRight() - capX) * 0.5f;
+        g.drawVerticalLine(juce::roundToInt(capX), r.getY() + 3.0f, r.getBottom() - 3.0f);
+        g.drawVerticalLine(juce::roundToInt(halfX), r.getY() + 3.0f, r.getBottom() - 3.0f);
+    }
+};
+
 class ClickableLabel : public juce::Label
 {
 public:
@@ -2273,6 +2669,9 @@ public:
     // Item id of the "Install Theme..." entry at the bottom of the list.
     static constexpr int installItemId = 100000;
 
+    // Item id of the video-background toggle at the top of the list.
+    static constexpr int videoBgItemId = 100001;
+
     explicit ThemePreviewComboBox(const juce::String& name)
         : juce::ComboBox(name)
     {
@@ -2284,6 +2683,11 @@ public:
 
     // Called instead of changing the selection when "Install Theme..." is picked.
     std::function<void()> onInstallRequested;
+
+    // Called when the video-background entry at the top of the list is picked;
+    // isVideoBgEnabled supplies its tick.
+    std::function<void()> onVideoBgToggled;
+    std::function<bool()> isVideoBgEnabled;
 
     void showPopup() override;
 };
@@ -2364,6 +2768,11 @@ public:
     ATButtonLookAndFeel chatBtnLAF;
     SamplePadsButtonLookAndFeel samplePadsBtnLAF;
     OutlinedLabelLookAndFeel outlinedLabelLAF;
+    TransmitPillLookAndFeel transmitPillLAF;
+    ChannelStepperHalfLookAndFeel channelStepperLAF;
+    SkinPickerLookAndFeel skinPickerLAF;
+    InputModeIconLookAndFeel inputModeIconLAF;
+    InputPickerLookAndFeel inputPickerLAF;
 
     void notifyPersistentSettingsDirty() { markPersistentSettingsDirty(); }
 
@@ -2443,13 +2852,18 @@ private:
     juce::Label localChordStatsLabel{ "LocalChordStats", "CPU 0.00%  MEM -- KB" };
     LeftClickOnlyTextButton addLocalChannelButton{ "+" };
     LeftClickOnlyTextButton removeLocalChannelButton{ "-" };
+    // Caption and plate of the channel stepper: the CH label and the - / +
+    // buttons share one rounded plate. The plate is a child component added
+    // before them so it lands underneath.
+    ChannelStepperPlate channelStepperPlate;
+    juce::Label channelStepperLabel{ "ChannelStepper", "CH" };
     TranslateMenuTextButton autoTuneButton{ "AT" };
     LeftClickOnlyTextButton vst3RackButton{ "VST" };
     std::unique_ptr<juce::DocumentWindow> vst3RackWindow;
     void showVst3RackWindow();
     std::array<NonlinearFaderSlider, NinjamVst3AudioProcessor::maxLocalChannels> localFaders;
     std::array<MasterPeakMeter, NinjamVst3AudioProcessor::maxLocalChannels> localPeakMeters;
-    std::array<juce::ComboBox, NinjamVst3AudioProcessor::maxLocalChannels> localInputModeSelectors;
+    std::array<InputModeToggle, NinjamVst3AudioProcessor::maxLocalChannels> localInputModeSelectors;
     std::array<juce::ComboBox, NinjamVst3AudioProcessor::maxLocalChannels> localInputSelectors;
     std::array<LeftClickOnlySlider, NinjamVst3AudioProcessor::maxLocalChannels> localReverbSendKnobs;
     std::array<LeftClickOnlySlider, NinjamVst3AudioProcessor::maxLocalChannels> localDelaySendKnobs;

@@ -6126,12 +6126,11 @@ NinjamVst3AudioProcessor::NinjamVst3AudioProcessor()
         localChannelPeaks[(size_t)i].store(0.0f);
         localChannelPeaksL[(size_t)i].store(0.0f);
         localChannelPeaksR[(size_t)i].store(0.0f);
-        // Default each local channel to its own mono input rather than the first
-        // stereo pair. A negative index encodes "stereo pair (-1 - pairIndex)", so
-        // the previous default of -1 captured local channel 1 from inputs 1/2 summed
-        // at 0.5 gain and announced a stereo NINJAM channel even when the DAW feeds a
-        // single mono source into a stereo bus.
-        localChannelInputs[(size_t)i].store(i);
+        // Default every local channel to the first stereo pair (In 1/2), which
+        // is what a singer or instrumentalist plugging into a stereo interface
+        // expects. A negative index encodes "stereo pair (-1 - pairIndex)"; the
+        // mono/stereo buttons and the input picker rewrite it from there.
+        localChannelInputs[(size_t)i].store(-1);
         localChannelReverbSends[(size_t)i].store(0.0f);
         localChannelDelaySends[(size_t)i].store(0.0f);
         localChannelNames[(size_t)i] = buildDefaultLocalChannelName(i);
