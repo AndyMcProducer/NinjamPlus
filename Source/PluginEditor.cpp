@@ -10236,6 +10236,7 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     addAndMakeVisible(voicePeakMeter);
     addAndMakeVisible(voiceInputSelector);
     voiceInputSelector.setTooltip("Voice input");
+    voiceInputSelector.setLookAndFeel(&voiceInputPickerLAF);
     voiceInputSelector.onChange = [this]
     {
         const int id = voiceInputSelector.getSelectedId();
@@ -10752,6 +10753,7 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
         modeSelector.setLookAndFeel(nullptr);
     for (auto& inputSelector : localInputSelectors)
         inputSelector.setLookAndFeel(nullptr);
+    voiceInputSelector.setLookAndFeel(nullptr);
     autoTuneButton.setLookAndFeel(nullptr);
     samplePadsButton.setLookAndFeel(nullptr);
     metronomeMuteButton.setLookAndFeel(nullptr);
@@ -11591,7 +11593,13 @@ void NinjamVst3AudioProcessorEditor::resized()
         voiceChatButton.setBounds(buttonArea.reduced(1, 0));
         voiceFader.setBounds(col);
         voicePeakMeter.setBounds(meterArea);
-        voiceInputSelector.setBounds(inputArea);
+        // Narrower than the column so it reads as a button rather than a bar,
+        // centred so it still lines up with the level readout underneath.
+        {
+            const int w = juce::jmin(48, inputArea.getWidth());
+            voiceInputSelector.setBounds(inputArea.withWidth(w)
+                                                   .withX(inputArea.getX() + (inputArea.getWidth() - w) / 2));
+        }
         voiceDbLabel.setBounds(dbArea);
         voiceChannelPulseBounds = pulseBounds.expanded(1);
     }

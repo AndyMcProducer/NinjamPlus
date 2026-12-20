@@ -2571,6 +2571,51 @@ public:
     }
 };
 
+// The voice channel's input picker: the same rounded plate and chevron as the
+// local I/O button, but sized down from the full column width so it reads as a
+// button rather than a bar. The chosen input stays visible in its own label.
+class VoiceInputPickerLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawComboBox(juce::Graphics& g, int width, int height, bool, int, int, int, int,
+                      juce::ComboBox& box) override
+    {
+        auto r = juce::Rectangle<int>(0, 0, width, height).toFloat().reduced(0.5f);
+        const auto bg      = box.findColour(juce::ComboBox::backgroundColourId);
+        const auto outline = box.findColour(juce::ComboBox::outlineColourId);
+
+        g.setColour(bg);
+        g.fillRoundedRectangle(r, 4.0f);
+        g.setColour(outline);
+        g.drawRoundedRectangle(r, 4.0f, 1.0f);
+
+        // Chevron first, so the label gets whatever room is left.
+        const auto arrow = r.removeFromRight(juce::jmin(11.0f, r.getWidth() * 0.30f));
+        const float cy = arrow.getCentreY();
+        juce::Path p;
+        p.startNewSubPath(arrow.getX() + 3.0f, cy - 2.0f);
+        p.lineTo(arrow.getCentreX(), cy + 3.0f);
+        p.lineTo(arrow.getRight() - 3.0f, cy - 2.0f);
+        g.setColour(box.findColour(juce::ComboBox::arrowColourId)
+                        .withAlpha(box.isEnabled() ? 0.9f : 0.2f));
+        g.strokePath(p, juce::PathStrokeType(2.0f));
+    }
+
+    void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
+    {
+        // Leave the right-hand room for the chevron drawn above.
+        label.setBounds(4, 1, juce::jmax(0, box.getWidth() - 18), box.getHeight() - 2);
+        label.setJustificationType(juce::Justification::centred);
+        label.setFont(getComboBoxFont(box));
+    }
+
+    juce::Font getComboBoxFont(juce::ComboBox& box) override
+    {
+        juce::ignoreUnused(box);
+        return juce::Font(juce::jmin(12.5f, (float) box.getHeight() * 0.68f), juce::Font::bold);
+    }
+};
+
 // Rounded plate behind the local-channel stepper: it owns the outline and the
 // two dividers, so the "CH" caption and the - / + halves just draw on top.
 class ChannelStepperPlate : public juce::Component
@@ -2773,6 +2818,7 @@ public:
     SkinPickerLookAndFeel skinPickerLAF;
     InputModeIconLookAndFeel inputModeIconLAF;
     InputPickerLookAndFeel inputPickerLAF;
+    VoiceInputPickerLookAndFeel voiceInputPickerLAF;
 
     void notifyPersistentSettingsDirty() { markPersistentSettingsDirty(); }
 
