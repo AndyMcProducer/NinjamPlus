@@ -9879,6 +9879,7 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     addAndMakeVisible(spreadOutputsButton);
     spreadOutputsButton.setClickingTogglesState(true);
     spreadOutputsButton.setToggleState(false, juce::dontSendNotification);
+    spreadOutputsButton.setLookAndFeel(&spreadOutputsLAF);
     spreadOutputsButton.setTooltip("Give each remote user their own stereo output (Out 3/4, 5/6, ...). Out 1/2 stays your local/main mix. "
                                    "A user who leaves keeps their output in case they return, until all outputs are needed. "
                                    "Start pair is in the settings menu; plugin hosts must have the extra output buses enabled.");
@@ -10754,6 +10755,7 @@ NinjamVst3AudioProcessorEditor::~NinjamVst3AudioProcessorEditor()
     for (auto& inputSelector : localInputSelectors)
         inputSelector.setLookAndFeel(nullptr);
     voiceInputSelector.setLookAndFeel(nullptr);
+    spreadOutputsButton.setLookAndFeel(nullptr);
     autoTuneButton.setLookAndFeel(nullptr);
     samplePadsButton.setLookAndFeel(nullptr);
     metronomeMuteButton.setLookAndFeel(nullptr);
@@ -11269,7 +11271,8 @@ void NinjamVst3AudioProcessorEditor::resized()
     topRow.removeFromRight(4);
     optionsButton.setBounds(topRow.removeFromRight(32));
     topRow.removeFromRight(6);
-    backgroundSelector.setBounds(topRow.removeFromRight(130));
+    // Just wide enough for the word "Skin" plus its chevron.
+    backgroundSelector.setBounds(topRow.removeFromRight(76));
     topRow.removeFromRight(6);
     recordButton.setBounds(topRow.removeFromRight(56));
     topRow.removeFromRight(3);
@@ -11372,13 +11375,13 @@ void NinjamVst3AudioProcessorEditor::resized()
     // Take the users header from the FULL width before splitting into local/master/user.
     // This keeps Transmit, Monitor, bitrate, MIDI/OSC, Spread Outputs, and Popout controls
     // at fixed positions regardless of how many local channels are added. The header was
-    // already carved further up (before the chat column), so only its left margin is
-    // trimmed here.
+    // already carved further up (before the chat column); its old 8px left margin is gone
+    // too, so the controls start flush with the content edge and line up with the strip
+    // beneath them.
     const int masterWidth = 190;
     const int masterMeterWidth = 18;
     const int masterControlColumnWidth = 70;
     const int contentX = usersHeader.getX();
-    usersHeader.removeFromLeft(8);
     // Above the master strip: layout (vertical/horizontal) toggle, FX and
     // Auto Level, spread evenly over the full width of the strip (layout
     // flush left, Auto Level flush right, equal gaps in between). The strip
@@ -11442,17 +11445,19 @@ void NinjamVst3AudioProcessorEditor::resized()
     usersHeader.removeFromLeft(leadGap);
     // MIDI/OSC sits next to the cog as a stacked MIDI/OSC plate.
     midiRelayTargetSelector.setBounds(usersHeader.removeFromLeft(34).withTrimmedTop(1));
-    // The slack that used to precede the MIDI/OSC control now follows it, so
-    // Spread Outputs and the channel count stay exactly where they were: the
-    // leading cluster tightened, so the slack grows by exactly the same amount.
+    // The slack keeps Spread Outputs anchored where it was: the leading cluster
+    // tightened, so the slack grows by exactly that amount, plus the 8px the
+    // header's left margin used to take (now handed back to the controls).
     {
         const int oldCluster = 70 + 10 + 80 + 10 + 30 + 4 + 34;
         const int newCluster = transmitW + leadGap + 46 + leadGap + 30 + leadGap + 34;
-        usersHeader.removeFromLeft(juce::jmax(0, 198 + (oldCluster - newCluster)));
+        usersHeader.removeFromLeft(juce::jmax(0, 198 + (oldCluster - newCluster)) + 8);
     }
-    spreadOutputsButton.setBounds(usersHeader.removeFromLeft(118).withTrimmedTop(2));
-    usersHeader.removeFromLeft(6);
-    maxChannelsLabel.setBounds(usersHeader.removeFromLeft(70).withTrimmedTop(2));
+    // Max Ch is gone: Spread Outputs grows into the 76px it used to fill
+    // (the 6px gap plus the 70px label), so the row still ends level with the
+    // master strip.
+    spreadOutputsButton.setBounds(usersHeader.removeFromLeft(118 + 6 + 70).withTrimmedTop(2));
+    maxChannelsLabel.setBounds({});
     // Hide the Connected Users label — no longer used
     usersLabel.setBounds(juce::Rectangle<int>());
 

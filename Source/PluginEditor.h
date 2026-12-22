@@ -2039,6 +2039,59 @@ public:
     }
 };
 
+// Spread Outputs reads as a button in the header instead of a checkbox: the
+// same rounded plate and accent as the AT/metronome buttons, filled while the
+// per-user output routing is active so the state is obvious at a glance.
+class SpreadOutputsButtonLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawToggleButton(juce::Graphics& g, juce::ToggleButton& button,
+                          bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
+    {
+        auto bounds = button.getLocalBounds().toFloat().reduced(1.0f);
+        const bool isOn = button.getToggleState();
+        const float r = 4.0f;
+
+        const juce::Colour bg  = isOn ? juce::Colour::fromRGB(10, 90, 160)
+                                      : juce::Colour::fromRGB(5, 22, 42);
+        const juce::Colour rim = juce::Colour::fromRGB(80, 185, 255)
+                                     .withAlpha(isOn ? 1.0f : 0.25f);
+
+        g.setColour(bg);
+        g.fillRoundedRectangle(bounds, r);
+        if (shouldDrawButtonAsHighlighted)
+        {
+            g.setColour(juce::Colours::white.withAlpha(0.06f));
+            g.fillRoundedRectangle(bounds, r);
+        }
+        if (shouldDrawButtonAsDown)
+        {
+            g.setColour(juce::Colours::black.withAlpha(0.28f));
+            g.fillRoundedRectangle(bounds, r);
+        }
+        g.setColour(rim);
+        g.drawRoundedRectangle(bounds, r, 1.5f);
+
+        // Bold centred label with the same black halo the rest of the header
+        // text uses, so it stays readable over any skin.
+        auto textArea = bounds.toNearestInt().reduced(3, 0);
+        const float fontSize = juce::jmin(13.0f, (float) textArea.getHeight() * 0.68f);
+        g.setFont(juce::Font(fontSize, juce::Font::bold));
+        const auto just = juce::Justification::centred;
+        const auto text = button.getButtonText();
+
+        g.setColour(juce::Colours::black.withAlpha(0.75f));
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                if (dx != 0 || dy != 0)
+                    g.drawFittedText(text, textArea.translated(dx, dy), just, 1, 0.9f);
+
+        const float alpha = button.isEnabled() ? (isOn ? 1.0f : 0.70f) : 0.35f;
+        g.setColour(juce::Colours::white.withAlpha(alpha));
+        g.drawFittedText(text, textArea, just, 1, 0.9f);
+    }
+};
+
 class FaderIconLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
@@ -2424,9 +2477,14 @@ public:
         juce::LookAndFeel_V4::drawComboBox(g, width, height, isButtonDown,
                                            buttonX, buttonY, buttonW, buttonH, box);
 
+        // The label is zeroed below, so ComboBox::paint hands us
+        // buttonW = width; trimming against that squeezes the text area to
+        // nothing and "Skin" vanishes. Trim against the chevron zone instead
+        // (LookAndFeel_V4 draws it starting at width - 30).
+        juce::ignoreUnused(buttonW);
         const auto textArea = juce::Rectangle<int>(0, 0, width, height)
-                                  .reduced(7, 0)
-                                  .withTrimmedRight(juce::jmax(6, buttonW - 8));
+                                  .reduced(6, 0)
+                                  .withTrimmedRight(23);
         g.setColour(box.findColour(juce::ComboBox::textColourId));
         g.setFont(getComboBoxFont(box));
         g.drawText("Skin", textArea, juce::Justification::centredLeft, false);
@@ -2819,6 +2877,7 @@ public:
     InputModeIconLookAndFeel inputModeIconLAF;
     InputPickerLookAndFeel inputPickerLAF;
     VoiceInputPickerLookAndFeel voiceInputPickerLAF;
+    SpreadOutputsButtonLookAndFeel spreadOutputsLAF;
 
     void notifyPersistentSettingsDirty() { markPersistentSettingsDirty(); }
 
