@@ -570,9 +570,12 @@ jobs:
             MACOS_DIR="${APP_PATH}/Contents/MacOS"
             RESOURCES_DIR="${APP_PATH}/Contents/Resources"
             copy_notice_files "${RESOURCES_DIR}"
-            rm -rf "${MACOS_DIR}/textures" "${MACOS_DIR}/advanced-vdo-client" || true
-            cp -R "${SRC_DIR}/textures" "${MACOS_DIR}/textures"
-            cp -R "${SRC_DIR}/advanced-vdo-client" "${MACOS_DIR}/advanced-vdo-client"
+            # Data belongs in Resources: codesign treats dotted folder names under
+            # Contents/MacOS (such as "Mr. Peaches II") as broken nested bundles.
+            rm -rf "${MACOS_DIR}/textures" "${MACOS_DIR}/advanced-vdo-client"
+            rm -rf "${RESOURCES_DIR}/textures" "${RESOURCES_DIR}/advanced-vdo-client"
+            cp -R "${SRC_DIR}/textures" "${RESOURCES_DIR}/textures"
+            cp -R "${SRC_DIR}/advanced-vdo-client" "${RESOURCES_DIR}/advanced-vdo-client"
 
             sign_bundle "${APP_PATH}"
 
