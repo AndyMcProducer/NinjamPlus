@@ -123,7 +123,7 @@ for (const obsParams of [{ obs: "1" }, { view: "obs" }]) {
 			body: JSON.stringify([{ type: "videoTimecode", userId: "remote-user", interval: 3,
 				timecode: 0, receiverBufferMs: 800, receiverBufferFinal: true }])
 		}));
-		await page.goto("/app?" + new URLSearchParams({ ...baseParams, ...obsParams }));
+		await page.goto("/app?" + new URLSearchParams({ ...baseParams, ...obsParams, relay: "" }));
 		const frame = await vdoFrame(page);
 		const params = new URL(frame.url()).searchParams;
 		expect(params.get("room")).toBe(baseParams.room);
@@ -137,6 +137,9 @@ for (const obsParams of [{ obs: "1" }, { view: "obs" }]) {
 		expect(tileParams.get("view")).toBe("camera_stream");
 		expect(tileParams.get("room")).toBe(baseParams.room);
 		expect(tileParams.get("solo")).toBe("1");
+		expect(params.has("relay")).toBe(true);
+		expect(tileParams.has("relay")).toBe(true);
+		expect(tileParams.has("tcp")).toBe(false);
 	});
 }
 

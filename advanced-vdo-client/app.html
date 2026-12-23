@@ -1993,6 +1993,7 @@
             params.set('autostart', '1');
             params.set('playsinline', '1');
             params.set('cleanoutput', '1');
+            applyVdoTransportOverrideParams(params);
             return vdoIframeBaseUrl() + '?' + params.toString();
         }
 

@@ -9969,7 +9969,7 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
         if (audioProcessor.getClient().GetStatus() == NJClient::NJC_STATUS_OK)
             serverMaxLocalChannels = juce::jmax(1, audioProcessor.getClient().GetMaxLocalChannels());
         const int maxUiLocalChannels = juce::jlimit(1, NinjamVst3AudioProcessor::maxLocalChannels,
-                                                    serverMaxLocalChannels > 2 ? serverMaxLocalChannels - 2 : 1);
+                                                    serverMaxLocalChannels > 1 ? NinjamVst3AudioProcessor::maxLocalChannels : 1);
         if (current < maxUiLocalChannels)
         {
             audioProcessor.setNumLocalChannels(current + 1);
@@ -11358,10 +11358,10 @@ void NinjamVst3AudioProcessorEditor::resized()
     if (audioProcessor.getClient().GetStatus() == NJClient::NJC_STATUS_OK)
         serverMaxLocalChannels = juce::jmax(1, audioProcessor.getClient().GetMaxLocalChannels());
     const int maxVisibleLocalChannels = juce::jlimit(1, NinjamVst3AudioProcessor::maxLocalChannels,
-                                                     serverMaxLocalChannels > 2 ? serverMaxLocalChannels - 2 : 1);
+                                                     serverMaxLocalChannels > 1 ? NinjamVst3AudioProcessor::maxLocalChannels : 1);
     numLocal = juce::jlimit(1, maxVisibleLocalChannels, numLocal);
 
-    const bool showSeparateVoiceChannel = serverMaxLocalChannels > 2 && audioProcessor.canUseDedicatedVoiceChatChannel();
+    const bool showSeparateVoiceChannel = audioProcessor.canUseDedicatedVoiceChatChannel();
     addLocalChannelButton.setEnabled(maxVisibleLocalChannels > 1 && audioProcessor.getNumLocalChannels() < maxVisibleLocalChannels);
     removeLocalChannelButton.setEnabled(audioProcessor.getNumLocalChannels() > 1);
     // When popped out, make local channel columns the same width as remote strips (80px).
@@ -12091,7 +12091,7 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
     if (audioProcessor.getClient().GetStatus() == NJClient::NJC_STATUS_OK)
         serverMaxLocalChannels = juce::jmax(1, audioProcessor.getClient().GetMaxLocalChannels());
     const int maxVisibleLocalChannels = juce::jlimit(1, NinjamVst3AudioProcessor::maxLocalChannels,
-                                                     serverMaxLocalChannels > 2 ? serverMaxLocalChannels - 2 : 1);
+                                                     serverMaxLocalChannels > 1 ? NinjamVst3AudioProcessor::maxLocalChannels : 1);
     numLocal = juce::jlimit(1, maxVisibleLocalChannels, numLocal);
     for (int i = 0; i < numLocal; ++i)
     {

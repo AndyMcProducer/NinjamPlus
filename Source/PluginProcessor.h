@@ -509,7 +509,7 @@ public:
     float getLocalPeakRight() const;
 
     void sendSideSignal(const juce::String& target, const juce::String& type, const juce::String& payload);
-    bool sendIntervalChannelSignal(const juce::String& type, const juce::String& payload);
+    bool serverRelaysSideSignals() const;
     bool sendPrivateChatSideSignal(const juce::String& type, const juce::String& payload, const juce::String& target = "*");
     void noteChatSyncPeer(const juce::String& sender);
     void sendIntervalSignal(const juce::String& type, const juce::String& payload, const juce::String& target = "*");
@@ -555,6 +555,8 @@ public:
     bool isNtpSynced() const;
     bool isNtpSyncInProgress() const;
     void beginNtpSyncAttempt(bool announceResult);
+    void maintainNtpSync();
+    void notifyVideoRoomReopenNeeded();
     double getNtpOffsetMs() const;
 
     // VDO TURN Mode: forces VDO.Ninja through TURN relay over TCP.
@@ -681,6 +683,8 @@ public:
     int measurePendingIntervalForIntegrationTest(int ageMs, bool withAudioGuid, bool hasPlaybackBoundary);
     bool verifyLateAudioGuidForIntegrationTest();
     void setIntervalSyncTagArrivalOffsetForIntegrationTest(int offsetMs);
+    void forcePrivateSignalsForIntegrationTest() { integrationForcePrivateSignals.store(true); }
+    std::atomic<bool> integrationForcePrivateSignals { false };
 #endif
 
 private:
@@ -1440,7 +1444,7 @@ private:
         double receivedAtMs = -1.0;
         // NTP-aligned absolute time (ms since Unix epoch) at which the
         // remote sender's BPI1 started. Zero if the sender doesn't have
-        // NTP sync. Used for one-shot buffer calculation.
+        // NTP sync. Used for the NTP buffer calculation.
         double ntpBpi1TimeMs = 0.0;
         double audioNtpEndTimeMs = 0.0;
         double audioBpm = 0.0;
@@ -1470,10 +1474,15 @@ private:
     // them.
     mutable juce::CriticalSection chatSyncPeerLock;
     std::map<juce::String, juce::String> chatSyncPeerNameByUserKey;
+    std::set<juce::String> privateSignalRecipients;
+    juce::String lastPrivateSignalText;
+    double lastPrivateSignalSentMs = 0.0;
     std::deque<juce::String> recentIntervalSyncAckEventIds;
     std::map<juce::String, double> pendingTransportProbeSentMsById;
     std::map<juce::String, long long> remoteLatencyLastAppliedIntervalByUser;
-    std::map<juce::String, bool> remoteNtpBufferAppliedByUser;
+    // Presence means a GUID-exact NTP buffer is applied. The value holds the
+    // consecutive readings that disagree with it, used to confirm a lasting shift.
+    std::map<juce::String, std::deque<int>> remoteNtpBufferAppliedByUser;
     // Peers whose camera buffer came from the NTP grid estimate (no audio
     // GUID yet). A later GUID-exact measurement overrides the estimate.
     std::map<juce::String, bool> remoteNtpBufferEstimatedByUser;
@@ -1514,6 +1523,9 @@ private:
     std::atomic<bool> ntpSynced { false };
     std::atomic<bool> ntpSyncInProgress { false };
     std::future<void> ntpSyncFuture;
+    // Wall clock minus monotonic clock at the last successful sync. A change
+    // means the system clock was adjusted and ntpOffsetMs no longer applies.
+    std::atomic<double> ntpSyncWallMinusMonotonicMs { 0.0 };
     double lastNtpSyncAttemptMs = 0.0;
     int ntpSyncAttemptCount = 0;
 
@@ -1712,6 +1724,8 @@ private:
     bool isRemoteOpusMultichannelPeer(int userIndex) const;
     void refreshRemoteOpusUserSnapshots();
     int getVoiceChatNinjamChannelIndex() const;
+    bool voiceOccupiesSharedChannel() const;
+    int lastSharedChannelRole = -1;
     bool isKnownOpusMultichannelLane(int userIndex, int channelIndex);
     bool isNinjamRemoteChannelVideoOnly(int userIndex, int channelIndex);
     bool isRemoteUserVoiceChatMode(int userIndex);

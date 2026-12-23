@@ -164,6 +164,26 @@ bool NinjamVst3AudioProcessor::testNtpPlaybackCorrelationForIntegrationTest()
     if (!check(remoteLatencyFirmDelayMsByUser["alpha"] == 2500,
                "duplicate must not rebuffer a synchronized peer")) return false;
 
+    // Only a lasting, consistent shift may replace a synchronized buffer.
+    auto alphaReading = [&](double delayMs)
+    {
+        queue("alpha", sourceNtpMs);
+        remoteAudioPlaybackBoundariesByUser["alpha"][guid] = { 1000, nowMs, sourceNtpMs + delayMs };
+        processPendingRemoteAudioPlaybackBoundaries(2000.0);
+        return remoteLatencyFirmDelayMsByUser["alpha"];
+    };
+    alphaReading(2500.0);
+    if (!check(alphaReading(3000.0) == 2500 && alphaReading(3010.0) == 2500 && alphaReading(2510.0) == 2500
+               && alphaReading(3000.0) == 2500 && alphaReading(3010.0) == 2500,
+               "transient shifts must not rebuffer")) return false;
+    if (!check(alphaReading(2990.0) == 3000, "three agreeing readings must correct a lasting shift")) return false;
+    if (!check(alphaReading(4000.0) == 3000 && alphaReading(5000.0) == 3000 && alphaReading(6000.0) == 3000,
+               "scattered readings must not rebuffer")) return false;
+    if (!check(alphaReading(3150.0) == 3000 && alphaReading(3150.0) == 3000 && alphaReading(3150.0) == 3000,
+               "small drift must not rebuffer")) return false;
+    alphaReading(2500.0); alphaReading(2500.0);
+    if (!check(alphaReading(2500.0) == 2500, "a later shift must be corrected too")) return false;
+
     // A provisional legacy estimate must not prevent the first NTP correction.
     remoteLatencyFirmDelayMsByUser["beta"] = 1500;
     remoteLatencyLastAppliedIntervalByUser["beta"] = 0;
@@ -305,6 +325,67 @@ bool NinjamVst3AudioProcessor::testNtpPlaybackCorrelationForIntegrationTest()
                    100.0, 16, true, cutoff + 4000.0, false)) return false;
     if (!tempoCase("bpi-transition-current-recording", cutoff - 1200.0, cutoff + 3600.0,
                    100.0, 8, true, cutoff + 4000.0, true)) return false;
+
+    // A synced peer must still get a buffer when our own NTP is blocked, and
+    // that buffer must follow a lasting shift.
+    ntpSynced.store(false);
+    earliestVdoSyncCaptureNtpMs = 0.0;
+    const double fallbackIntervalMs = 60000.0 * getBPI() / getBPM();
+    int fallbackInterval = 100;
+    auto fallbackReading = [&](double playbackOffsetMs)
+    {
+        ++fallbackInterval;
+        const auto fallbackGuid = juce::String::toHexString(fallbackInterval).paddedLeft('0', 32);
+        juce::DynamicObject::Ptr tag = new juce::DynamicObject();
+        tag->setProperty("userId", "no-local-ntp");
+        tag->setProperty("syncSessionId", "fallback-session");
+        tag->setProperty("intervalIndex", fallbackInterval);
+        tag->setProperty("intervalAbsolute", fallbackInterval);
+        tag->setProperty("beatIndex", 0);
+        tag->setProperty("bpm", (double)getBPM());
+        tag->setProperty("bpi", getBPI());
+        tag->setProperty("audioGuid", fallbackGuid);
+        tag->setProperty("ntpSynced", true);
+        tag->setProperty("ntpBpi1TimeMs", sourceNtpMs);
+        processSyncSignal("no-local-ntp", "intervalSyncTag", juce::JSON::toString(juce::var(tag.get())), "VDO");
+        const long long playbackSample = intervalSyncSampleCounter.load()
+            + (long long)std::llround(playbackOffsetMs * getSampleRate() / 1000.0);
+        remoteAudioPlaybackBoundariesByUser["no-local-ntp"][fallbackGuid] = { playbackSample, nowMs, 0.0 };
+        processPendingRemoteAudioPlaybackBoundaries(fallbackIntervalMs);
+        const auto found = remoteLatencyFirmDelayMsByUser.find("no-local-ntp");
+        return found == remoteLatencyFirmDelayMsByUser.end() ? -1 : found->second;
+    };
+    fallbackReading(1000.0); fallbackReading(1000.0);
+    if (!check(std::abs(fallbackReading(1000.0) - (int)std::llround(fallbackIntervalMs + 1000.0)) <= 1,
+               "missing local NTP must fall back to interval timing")) return false;
+    for (int reading = 0; reading < 12; ++reading)
+        fallbackReading(1600.0);
+    if (!check(std::abs(fallbackReading(1600.0) - (int)std::llround(fallbackIntervalMs + 1600.0)) <= 200,
+               "interval timing must follow a lasting shift")) return false;
+
+    // An adjusted system clock must invalidate the old offset; a steady one must not.
+    ntpSynced.store(true);
+    ntpSyncInProgress.store(false);
+    lastNtpSyncAttemptMs = juce::Time::getMillisecondCounterHiRes();
+    const double wallMinusMonotonicMs = (double)juce::Time::currentTimeMillis()
+        - juce::Time::getMillisecondCounterHiRes();
+    ntpSyncWallMinusMonotonicMs.store(wallMinusMonotonicMs);
+    int attempts = ntpSyncAttemptCount;
+    maintainNtpSync();
+    if (!check(ntpSynced.load() && ntpSyncAttemptCount == attempts,
+               "steady clock must not resync early")) return false;
+    ntpSyncWallMinusMonotonicMs.store(wallMinusMonotonicMs - 700.0);
+    maintainNtpSync();
+    if (!check(ntpSyncAttemptCount == attempts + 1, "clock step must resync immediately")) return false;
+    ntpSyncFuture.wait();
+    ntpSynced.store(true);
+    ntpSyncWallMinusMonotonicMs.store((double)juce::Time::currentTimeMillis()
+        - juce::Time::getMillisecondCounterHiRes());
+    lastNtpSyncAttemptMs = juce::Time::getMillisecondCounterHiRes() - 600001.0;
+    attempts = ntpSyncAttemptCount;
+    maintainNtpSync();
+    if (!check(ntpSyncAttemptCount == attempts + 1, "a working clock must be rechecked")) return false;
+    ntpSyncFuture.wait();
     vdoVideoSyncEnabled.store(false);
 
     // Exercise the sender's coherent completed-GUID/start-time snapshot.
@@ -418,6 +499,9 @@ struct Client
                     }
                     inputCapture.write(reinterpret_cast<const char*>(audio.getReadPointer(0)), blockSize * sizeof(float));
                 }
+                if (sharedChannelTone)
+                    for (int sample = 0; sample < blockSize; ++sample)
+                        audio.setSample(0, sample, 0.2f * (float)std::sin(sample * 10.0 * juce::MathConstants<double>::twoPi / blockSize));
                 if (referenceTone)
                 {
                     const double wallMs = (double)juce::Time::currentTimeMillis();
@@ -468,6 +552,7 @@ struct Client
     std::thread audioThread;
     bool captureLiveProbe = false;
     bool referenceTone = false;
+    bool sharedChannelTone = false;
 };
 
 struct RemoteObservation
@@ -605,6 +690,150 @@ double circularDistance(double lhs, double rhs, double modulus)
 {
     const double wrapped = positiveModulo(lhs - rhs, modulus);
     return juce::jmin(wrapped, modulus - wrapped);
+}
+
+// Two NJ+ clients and one plain NINJAM client on a server without side signals.
+int verifySharedChannel(int serverPort, int maxChannels)
+{
+    const juce::String host = "127.0.0.1:" + juce::String(serverPort);
+    struct Seen { std::atomic<int> hiddenChat { 0 }, rawItems { 0 }; } seen;
+    NJClient observer;
+    const auto observerDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+        .getNonexistentChildFile("ninjamplus-observer", {}, false);
+    observerDir.createDirectory();
+    observer.SetWorkDir(const_cast<char*>(observerDir.getFullPathName().toRawUTF8()));
+    observer.LicenseAgreementCallback = [](void*, const char*) { return 1; };
+    observer.ChatMessage_User = &seen;
+    observer.ChatMessage_Callback = [](void* user, NJClient*, const char** parms, int count)
+    {
+        for (int i = 0; i < count; ++i)
+            if (parms[i] != nullptr && juce::String::fromUTF8(parms[i]).contains("__NINJAM_VST3_"))
+                ++static_cast<Seen*>(user)->hiddenChat;
+    };
+    observer.IntervalMediaItem_User = &seen;
+    observer.IntervalMediaItem_Callback = [](void* user, NJClient*, const char*, int, unsigned int fourcc,
+                                             const unsigned char*, const void*, int)
+    {
+        if ((fourcc & 0xffffffu) == ((unsigned)'N' | (unsigned)'J' << 8 | (unsigned)'S' << 16))
+            ++static_cast<Seen*>(user)->rawItems;
+    };
+
+    auto alpha = std::make_unique<Client>("alpha");
+    auto bravo = std::make_unique<Client>("bravo");
+    for (auto* client : { alpha.get(), bravo.get() })
+    {
+        client->sharedChannelTone = true;
+        client->processor.forcePrivateSignalsForIntegrationTest();
+        client->processor.setMetronomeMuted(true);
+        client->processor.setLocalChannelInput(0, 0);
+        client->processor.setVoiceChannelInput(0);
+        client->processor.setTransmitLocal(true);
+        client->processor.connectToServer(host, client->name, "testpass");
+        client->startAudio();
+    }
+    observer.Connect(host.toRawUTF8(), "charlie", "testpass");
+    auto run = [&](int durationMs) { pump({ alpha.get(), bravo.get() }, durationMs, [&] { while (!observer.Run()) {} }, 20.0); };
+    auto waitFor = [&](const char* what, const std::function<bool()>& done)
+    {
+        const auto deadline = juce::Time::getMillisecondCounterHiRes() + 12000.0;
+        while (juce::Time::getMillisecondCounterHiRes() < deadline)
+        {
+            if (done())
+            {
+                std::cout << "ok: " << what << std::endl;
+                return true;
+            }
+            run(100);
+        }
+        std::cerr << "FAIL: " << what << std::endl;
+        return false;
+    };
+    auto channelIs = [](NJClient& client, const char* user, int channel, const char* name, int wantedFlags)
+    {
+        for (int i = 0; i < client.GetNumUsers(); ++i)
+        {
+            const char* found = client.GetUserState(i);
+            if (found == nullptr || !juce::String::fromUTF8(found).startsWith(user))
+                continue;
+            int flags = 0;
+            const char* actual = client.GetUserChannelState(i, channel, nullptr, nullptr, nullptr,
+                                                            nullptr, nullptr, nullptr, &flags);
+            return name == nullptr ? actual == nullptr
+                                   : actual != nullptr && juce::String::fromUTF8(actual) == name && flags == wantedFlags;
+        }
+        return false;
+    };
+    auto peak = [](NJClient& client, const char* user, int channel)
+    {
+        for (int i = 0; i < client.GetNumUsers(); ++i)
+            if (const char* found = client.GetUserState(i))
+                if (juce::String::fromUTF8(found).startsWith(user))
+                    return client.GetUserChannelPeak(i, channel);
+        return 0.0f;
+    };
+    auto alphaMultichannelAtBravo = [&]
+    {
+        for (const auto& user : bravo->processor.getConnectedUsers())
+            if (user.name.startsWith("alpha"))
+                return user.isMultiChanPeer;
+        return false;
+    };
+    auto& remote = bravo->processor.getClient();
+    const int hidden = NJClient::NJCLIENT_CHANNEL_FLAG_VIDEO_ONLY;
+    bool ok = waitForConnected({ alpha.get(), bravo.get() }, 8000);
+    ok = ok && waitFor("observer connected", [&] { return observer.GetStatus() == NJClient::NJC_STATUS_OK; });
+    ok = ok && waitFor("idle channel 1 is the hidden marker", [&] { return channelIs(observer, "alpha", 1, "", hidden); });
+    ok = ok && waitFor("channel 0 flags stay zero for Jamtaba", [&]
+        { return observer.GetNumUsers() >= 2 && channelIs(observer, "bravo", 1, "", hidden)
+              && (channelIs(observer, "alpha", 0, "Input", 0)
+                  || channelIs(observer, "alpha", 0, alpha->processor.getLocalChannelName(0).toRawUTF8(), 0)); });
+    if (ok) alpha->processor.setNumLocalChannels(2);
+    ok = ok && waitFor("multichannel starts on channel 1", [&] { return channelIs(remote, "alpha", 1, "NJ+ Opus", 0); });
+    ok = ok && waitFor("peer learns multichannel through hidden messages", alphaMultichannelAtBravo);
+    ok = ok && alpha->processor.startVideoSyncForIntegrationTest() && bravo->processor.startVideoSyncForIntegrationTest();
+    ok = ok && waitFor("camera sync tags arrive through hidden messages", [&]
+        { return alpha->processor.getAcceptedRemoteSyncMarkersForIntegrationTest() > 0
+              && bravo->processor.getAcceptedRemoteSyncMarkersForIntegrationTest() > 0; });
+    // Mute the instruments so only the voice input can make a sound.
+    auto muteInstruments = [&](bool mute)
+    {
+        for (int ch = 0; ch < 2; ++ch)
+            alpha->processor.setLocalChannelGain(ch, mute ? 0.0f : 1.0f);
+    };
+    if (ok) alpha->processor.setVoiceChatMode(true);
+    if (maxChannels == 2)
+    {
+        ok = ok && waitFor("voice takes channel 1", [&] { return channelIs(remote, "alpha", 1, "NJ+ Voice", 2); });
+        ok = ok && waitFor("peer sees multichannel pause", [&] { return !alphaMultichannelAtBravo(); });
+        ok = ok && waitFor("instruments are heard on channel 0", [&] { return peak(remote, "alpha", 0) > 0.001f; });
+        muteInstruments(true);
+        if (ok) run(3000);
+        ok = ok && waitFor("voice is heard on channel 1", [&] { return peak(remote, "alpha", 1) > 0.001f; });
+    }
+    else
+    {
+        ok = ok && waitFor("voice uses channel 2", [&] { return channelIs(remote, "alpha", 2, "Voice", 2); });
+        ok = ok && waitFor("multichannel keeps channel 1", [&]
+            { return channelIs(remote, "alpha", 1, "NJ+ Opus", 0) && alphaMultichannelAtBravo(); });
+        muteInstruments(true);
+        if (ok) run(3000);
+        ok = ok && waitFor("voice is heard on channel 2", [&] { return peak(remote, "alpha", 2) > 0.001f; });
+    }
+    muteInstruments(false);
+    if (ok) alpha->processor.setVoiceChatMode(false);
+    ok = ok && waitFor("multichannel resumes after voice", [&]
+        { return channelIs(remote, "alpha", 1, "NJ+ Opus", 0) && alphaMultichannelAtBravo()
+              && channelIs(remote, "alpha", 2, nullptr, 0); });
+    if (ok) alpha->processor.setNumLocalChannels(1);
+    if (ok) run(1500);
+    std::cout << "observer hidden chat=" << seen.hiddenChat << " raw items=" << seen.rawItems << std::endl;
+    ok = ok && seen.hiddenChat == 0 && seen.rawItems == 0;
+    observer.Disconnect();
+    alpha.reset();
+    bravo.reset();
+    observerDir.deleteRecursively();
+    std::cout << (ok ? "PASS" : "FAIL") << ": shared channel with " << maxChannels << " channels" << std::endl;
+    return ok ? 0 : 1;
 }
 
 int medianOfLastFive(const std::vector<int>& values)
@@ -818,16 +1047,19 @@ int main(int argc, char* argv[])
         else if (option.startsWith("--duration-seconds=")) liveDurationSeconds = juce::jlimit(30, 3600, option.fromFirstOccurrenceOf("=", false, false).getIntValue());
         else if (option.startsWith("--bpm=")) liveBpm = juce::jlimit(40, 240, option.fromFirstOccurrenceOf("=", false, false).getIntValue());
     }
+    const int sharedChannelTest = argc >= 3 && juce::String::fromUTF8(argv[2]).startsWith("--shared-channel=")
+        ? juce::String::fromUTF8(argv[2]).fromFirstOccurrenceOf("=", false, false).getIntValue() : 0;
     const juce::String config =
         "Port " + juce::String(serverPort) + "\n"
         "MaxUsers 8\n"
-        "MaxChannels 32 4\n"
+        "MaxChannels " + juce::String(sharedChannelTest > 0 ? sharedChannelTest : 32) + " 4\n"
         "AnonymousUsers no\n"
         "AllowHiddenUsers yes\n"
         "SetVotingThreshold 50\n"
         "ACL 127.0.0.1/32 allow\n"
         "User alpha testpass *\n"
         "User bravo testpass *\n"
+        "User charlie testpass *\n"
         + (liveVdo ? "DefaultBPM " + juce::String(liveBpm) + "\nDefaultBPI 16\n" : juce::String("DefaultBPM 200\nDefaultBPI 2\n"));
     if (!configFile.replaceWithText(config))
         return fail("could not write local NINJAM server config");
@@ -843,6 +1075,14 @@ int main(int argc, char* argv[])
         return fail("local NINJAM server did not listen: " + output);
     }
     std::cout << "phase: server listening on " << serverPort << std::endl;
+
+    if (sharedChannelTest > 0)
+    {
+        const int sharedResult = verifySharedChannel(serverPort, sharedChannelTest);
+        server.kill();
+        tempRoot.deleteRecursively();
+        return sharedResult;
+    }
 
     if (argc >= 5 && juce::String::fromUTF8(argv[2]) == "--reference-public")
     {

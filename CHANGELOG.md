@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.12.1 - 2026-12-23
+
+### Hidden Messages Replace the Control Channel
+
+- Send all NINJAMplus control data as private messages between NINJAMplus users on servers without side signals. NINJAM channels now carry audio only.
+- Move multichannel audio to channel 1 and voice to channel 2, so servers with three channels fit normal audio, multichannel, and voice together.
+- On two-channel servers, voice and multichannel take turns on channel 1. Turning voice on pauses multichannel and keeps the normal mix on channel 0.
+- Servers that allow one channel no longer carry control data in the audio channel. Camera timing there needs the video room connection.
+
+### Camera Sync and Connection Fixes
+
+- Fall back to interval timing when this computer cannot reach the NTP servers.
+- Correct a camera delay when three measurements in a row agree that it moved by more than 200 ms.
+- Recheck the NTP clock every ten minutes and straight after the system clock changes.
+- Keep both UDP and TLS relays in VDO TURN Mode and Mobile Hotspot Mode, and apply relay settings to OBS camera views.
+- Say when the video page must be reopened for a connection mode change to apply.
+
 ## v0.11.0.5 - 2026-09-25
 
 ### Hidden Sync Transport Fallbacks for Vanilla Servers

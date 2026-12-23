@@ -4512,11 +4512,17 @@ namespace
     constexpr int kNinjamZapVideoOnlyChannelFlag = NJClient::NJCLIENT_CHANNEL_FLAG_VIDEO_ONLY;
     constexpr const char* sideSignalChatPrefix = "__NINJAM_VST3_SIDESIGNAL__ ";
     constexpr int remoteLatencyUpdateCadenceIntervals = 8;
-    // Fixed indices: 0=legacy audio, 1=hidden NJ+ control, 2=Opus multichannel lane, 3=voice.
-    constexpr int kNinjamPlusControlChannelIndex = 1;
-    constexpr int kVoiceChatChannelIndex = 3;
-    constexpr int kOpusMultichannelBaseIndex = 2;
-    constexpr int kSyncSignalChannelIndex = kNinjamPlusControlChannelIndex;
+    // Channel 0 is always the legacy Vorbis mix. Channel 1 is shared: an empty
+    // hidden marker while idle, otherwise the Opus multichannel lane or, on
+    // two-channel servers, voice. Voice uses channel 2 where the server has one.
+    // Control data never uses a channel; see sendPrivateChatSideSignal().
+    constexpr int kNinjamPlusSharedChannelIndex = 1;
+    constexpr int kOpusMultichannelBaseIndex = kNinjamPlusSharedChannelIndex;
+    constexpr int kVoiceChatChannelIndex = 2;
+    // Exact names identify NJ+ peers while the shared channel carries audio.
+    // Do not use spare flag bits: Jamtaba compares channel flags exactly.
+    constexpr const char* kSharedOpusChannelName = "NJ+ Opus";
+    constexpr const char* kSharedVoiceChannelName = "NJ+ Voice";
     constexpr double intervalHelperPayloadMinWriteMs = 500.0;
     constexpr double videoBufferRefreshLifetimeMs = 1500.0;
     constexpr size_t remoteLatencyMedianWindowSize = 9;
@@ -7679,7 +7685,8 @@ void NinjamVst3AudioProcessor::broadcastOpusSyncSupport(const juce::String& targ
     const bool opusLanesFit = serverMaxLocalChannels > kOpusMultichannelBaseIndex;
     const int maxFittedLocalChannels = opusLanesFit ? maxLocalChannels : 1;
     const int advertisedNumChannels = juce::jlimit(1, maxFittedLocalChannels, getEffectiveLocalChannelCount());
-    obj->setProperty("enabled", advertisedNumChannels > 1 && opusLanesFit && isTransmittingLocal());
+    obj->setProperty("enabled", advertisedNumChannels > 1 && opusLanesFit && isTransmittingLocal()
+                                  && !voiceOccupiesSharedChannel());
     obj->setProperty("numChannels", advertisedNumChannels);
     obj->setProperty("packedChannelCount", getConfiguredLocalOpusPackedChannelCount(advertisedNumChannels));
     obj->setProperty("opusBaseChannel", kOpusMultichannelBaseIndex);
@@ -7700,12 +7707,7 @@ void NinjamVst3AudioProcessor::broadcastOpusSyncSupport(const juce::String& targ
     obj->setProperty("eventId", "opusSupport:" + (userId.isNotEmpty() ? userId : currentUser) + ":" + juce::String(++sideSignalEventCounter));
     const juce::String payload = juce::JSON::toString(juce::var(obj.get()));
 
-    // Prefer the server side-signal path when it is available.
     sendSideSignal(target.isNotEmpty() ? target : "*", "opusSyncSupport", payload);
-
-    // Raw NJ+ discovery and metadata stay exclusively on the hidden control carrier.
-    if (kNinjamPlusControlChannelIndex < serverMaxLocalChannels)
-        ninjamClient.SendRawIntervalItem(kNinjamPlusControlChannelIndex, kOpusSyncFourcc, payload.toRawUTF8(), (int)payload.getNumBytesAsUTF8());
 }
 
 void NinjamVst3AudioProcessor::refreshOpusSyncAvailabilityFromUsers()
@@ -7792,8 +7794,8 @@ void NinjamVst3AudioProcessor::syncLocalIntervalChannelConfig()
     const bool opusLanesFit = serverMaxLocalChannels > kOpusMultichannelBaseIndex;
     const int maxFittedLocalChannels = opusLanesFit ? maxLocalChannels : 1;
     const int numCh = juce::jlimit(1, maxFittedLocalChannels, getEffectiveLocalChannelCount());
-    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && shouldTransmit && opusLanesFit;
-    const bool controlChannelAvailable = kNinjamPlusControlChannelIndex < serverMaxLocalChannels;
+    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && shouldTransmit && opusLanesFit && !voiceOccupiesSharedChannel();
+    const bool sharedChannelAvailable = kNinjamPlusSharedChannelIndex < serverMaxLocalChannels;
     const bool singleStereoLocal = numCh == 1 && getLocalChannelInput(0) < 0;
     const int voiceChannel = voiceChatMode ? getVoiceChatNinjamChannelIndex() : -1;
     const bool voiceChannelAvailable = canUseDedicatedVoiceChatChannel()
@@ -7804,14 +7806,28 @@ void NinjamVst3AudioProcessor::syncLocalIntervalChannelConfig()
     const int videoChannel = cameraVideoEnabled ? getNinjamZapVideoChannelIndex() : -1;
     const int maxManagedChannel = kOpusMultichannelBaseIndex + maxLocalChannels + 3;
 
-    auto configureControlChannel = [&]
+    enum class SharedRole { none, marker, opus, voice };
+    const SharedRole sharedRole = !sharedChannelAvailable ? SharedRole::none
+        : multiChanAuto ? SharedRole::opus
+        : (voiceChannelAvailable && voiceChannel == kNinjamPlusSharedChannelIndex) ? SharedRole::voice
+        : SharedRole::marker;
+    if (lastSharedChannelRole != (int)sharedRole)
     {
-        if (!controlChannelAvailable)
+        // Start clean so the previous role's codec and source settings cannot
+        // leak into the new one.
+        ninjamClient.DeleteLocalChannel(kNinjamPlusSharedChannelIndex);
+        lastSharedChannelRole = (int)sharedRole;
+    }
+
+    auto configureSharedChannelMarker = [&]
+    {
+        if (sharedRole != SharedRole::marker)
             return;
 
-        ninjamClient.SetLocalChannelInfo(kNinjamPlusControlChannelIndex, "",
+        // Carries no data. The hidden flag lets every NJ+ version recognise us.
+        ninjamClient.SetLocalChannelInfo(kNinjamPlusSharedChannelIndex, "",
             true, 1023, true, 24, true, true, false, 0, true, kNinjamZapVideoOnlyChannelFlag);
-        ninjamClient.SetLocalChannelMonitoring(kNinjamPlusControlChannelIndex, false, 0.f, false, 0.f, true, true, false, false);
+        ninjamClient.SetLocalChannelMonitoring(kNinjamPlusSharedChannelIndex, false, 0.f, false, 0.f, true, true, false, false);
     };
 
     auto configureVoiceChannel = [&](int sourceChannel)
@@ -7819,7 +7835,7 @@ void NinjamVst3AudioProcessor::syncLocalIntervalChannelConfig()
         if (!voiceChannelAvailable)
             return;
 
-        ninjamClient.SetLocalChannelInfo(voiceChannel, "Voice",
+        ninjamClient.SetLocalChannelInfo(voiceChannel, voiceChannel == kNinjamPlusSharedChannelIndex ? kSharedVoiceChannelName : "Voice",
             true, shouldTransmitVoice ? sourceChannel : 1023,
             true, bitrate, true, true, false, 0, true, voiceFlags);
         ninjamClient.SetLocalChannelMonitoring(voiceChannel, false, 0.f, false, 0.f, true, true, false, false);
@@ -7829,13 +7845,11 @@ void NinjamVst3AudioProcessor::syncLocalIntervalChannelConfig()
     {
         if (channelIndex == 0)
             return true;
-        if (controlChannelAvailable && channelIndex == kNinjamPlusControlChannelIndex)
+        if (sharedChannelAvailable && channelIndex == kNinjamPlusSharedChannelIndex)
             return true;
         if (voiceChannelAvailable && channelIndex == voiceChannel)
             return true;
         if (videoChannel >= 0 && channelIndex == videoChannel)
-            return true;
-        if (multiChanAuto && channelIndex == kOpusMultichannelBaseIndex)
             return true;
         return false;
     };
@@ -7847,11 +7861,11 @@ void NinjamVst3AudioProcessor::syncLocalIntervalChannelConfig()
                 ninjamClient.DeleteLocalChannel(i);
     };
 
-    configureControlChannel();
+    configureSharedChannelMarker();
 
     if (multiChanAuto)
     {
-        // ch0: legacy Vorbis mixdown. ch1: hidden NJ+ control. ch2: single Opus multichannel lane.
+        // ch0: legacy Vorbis mixdown. ch1: single Opus multichannel lane.
         juce::String ch0Name = getLocalChannelName(0);
         if (ch0Name.isEmpty()) ch0Name = "Mix";
         const int ch0SourceChannel = 0 | 1024; // stereo mix buffer at inputs[0]/inputs[1] for legacy Vorbis
@@ -7859,14 +7873,15 @@ void NinjamVst3AudioProcessor::syncLocalIntervalChannelConfig()
             true, shouldTransmit ? ch0SourceChannel : 1023,
             true, bitrate, true, true, false, 0, true, normalFlags);
         ninjamClient.SetLocalChannelMonitoring(0, false, 0.f, false, 0.f, true, true, false, false);
-        ninjamClient.SetLocalChannelInfo(kOpusMultichannelBaseIndex, "Opus",
+        ninjamClient.SetLocalChannelInfo(kOpusMultichannelBaseIndex, kSharedOpusChannelName,
             true, 0,
             true, bitrate, true, true, false, 0, true, normalFlags);
         ninjamClient.SetLocalChannelOpusSourceChannels(kOpusMultichannelBaseIndex,
                                                        2,
                                                        shouldTransmit ? getConfiguredLocalOpusPackedChannelCount(numCh) : 0);
         ninjamClient.SetLocalChannelMonitoring(kOpusMultichannelBaseIndex, false, 0.f, false, 0.f, true, true, false, false);
-        configureVoiceChannel(0);
+        // processBlock() appends the voice input after the stereo mix and Opus sources.
+        configureVoiceChannel(2 + getConfiguredLocalOpusPackedChannelCount(numCh));
         configureNinjamZapVideoLocalChannel();
         deleteUnusedManagedChannels();
     }
@@ -7910,6 +7925,9 @@ void NinjamVst3AudioProcessor::setVoiceChatMode(bool enabled)
     voiceChatMode = enabled;
     applyCodecPreference();
     syncLocalIntervalChannelConfig();
+    // On two-channel servers this also starts or stops multichannel, so tell
+    // peers now instead of leaving them on a lane that just stopped.
+    broadcastOpusSyncSupport();
 
     if (vdoVideoSyncEnabled.load(std::memory_order_relaxed) && videoHelperRunning.load(std::memory_order_relaxed))
     {
@@ -7926,7 +7944,13 @@ bool NinjamVst3AudioProcessor::isVoiceChatMode() const
 
 int NinjamVst3AudioProcessor::getVoiceChatNinjamChannelIndex() const
 {
-    return kVoiceChatChannelIndex;
+    return getServerMaxLocalChannels() > kVoiceChatChannelIndex
+        ? kVoiceChatChannelIndex : kNinjamPlusSharedChannelIndex;
+}
+
+bool NinjamVst3AudioProcessor::voiceOccupiesSharedChannel() const
+{
+    return voiceChatMode && getVoiceChatNinjamChannelIndex() == kNinjamPlusSharedChannelIndex;
 }
 
 void NinjamVst3AudioProcessor::applyCodecPreference()
@@ -7935,7 +7959,7 @@ void NinjamVst3AudioProcessor::applyCodecPreference()
     const bool opusLanesFit = serverMaxLocalChannels > kOpusMultichannelBaseIndex;
     const int maxFittedLocalChannels = opusLanesFit ? maxLocalChannels : 1;
     const int numCh = juce::jlimit(1, maxFittedLocalChannels, getEffectiveLocalChannelCount());
-    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && isTransmittingLocal() && opusLanesFit;
+    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && isTransmittingLocal() && opusLanesFit && !voiceOccupiesSharedChannel();
     const int decodeCaps = NJClient::NJCLIENT_CAP_DECODE_VORBIS | NJClient::NJCLIENT_CAP_DECODE_OPUS;
     unsigned int vorbisMask = 0x1u;
     const int voiceChannel = voiceChatMode && canUseDedicatedVoiceChatChannel() ? getVoiceChatNinjamChannelIndex() : -1;
@@ -8023,6 +8047,7 @@ void NinjamVst3AudioProcessor::resetIntervalSyncTimingCache()
     {
         const juce::ScopedLock lock(chatSyncPeerLock);
         chatSyncPeerNameByUserKey.clear();
+        privateSignalRecipients.clear();
     }
 }
 
@@ -8995,7 +9020,7 @@ int NinjamVst3AudioProcessor::syncNinjamZapVideoSubscriptions(bool subscribe)
                                                                   &flags);
             if (chName == nullptr || ((flags & kNinjamZapVideoOnlyChannelFlag) == 0))
                 continue;
-            if (channelIndex == kNinjamPlusControlChannelIndex)
+            if (channelIndex == kNinjamPlusSharedChannelIndex)
                 continue;
             if (isKnownOpusMultichannelLane(userIndex, channelIndex))
                 continue;
@@ -9024,6 +9049,22 @@ int NinjamVst3AudioProcessor::ensureRawIntervalSyncFallbackSubscriptions()
     int changed = 0;
     const int serverMaxLocalChannels = juce::jmax(1, serverMaxLocalChannelsCached.load(std::memory_order_relaxed));
     const int numUsers = ninjamClient.GetNumUsers();
+    {
+        // Never message someone who left: the server would answer with a
+        // visible "No such user" line.
+        std::set<juce::String> presentNames;
+        for (int userIndex = 0; userIndex < numUsers; ++userIndex)
+            if (const char* presentName = ninjamClient.GetUserState(userIndex))
+                presentNames.insert(juce::String::fromUTF8(presentName).trim());
+        const juce::ScopedLock lock(chatSyncPeerLock);
+        for (auto it = chatSyncPeerNameByUserKey.begin(); it != chatSyncPeerNameByUserKey.end();)
+        {
+            if (presentNames.count(it->second) == 0)
+                it = chatSyncPeerNameByUserKey.erase(it);
+            else
+                ++it;
+        }
+    }
     for (int userIndex = 0; userIndex < numUsers; ++userIndex)
     {
         auto ensureSubscription = [&](int channelIndex, int desiredFlags, const char* desiredName, bool allowExistingVisibleChannel)
@@ -9056,16 +9097,24 @@ int NinjamVst3AudioProcessor::ensureRawIntervalSyncFallbackSubscriptions()
         {
             int advertisedControlFlags = 0;
             const char* advertisedControlName = nullptr;
-            if (kNinjamPlusControlChannelIndex < serverMaxLocalChannels)
+            if (kNinjamPlusSharedChannelIndex < serverMaxLocalChannels)
             {
                 advertisedControlName = ninjamClient.GetUserChannelState(userIndex,
-                                                                          kNinjamPlusControlChannelIndex,
+                                                                          kNinjamPlusSharedChannelIndex,
                                                                           nullptr, nullptr, nullptr,
                                                                           nullptr, nullptr, nullptr,
                                                                           &advertisedControlFlags);
             }
             const bool hasAdvertisedControlCarrier = advertisedControlName != nullptr
                 && ((advertisedControlFlags & kNinjamZapVideoOnlyChannelFlag) != 0);
+            const juce::String sharedChannelName = advertisedControlName != nullptr
+                ? juce::String::fromUTF8(advertisedControlName) : juce::String();
+            // Channel lists reach every client on join, so this finds peers on
+            // vanilla servers without sending anything to anyone else.
+            if (hasAdvertisedControlCarrier
+                || sharedChannelName == kSharedOpusChannelName
+                || (sharedChannelName == kSharedVoiceChannelName && (advertisedControlFlags & 2) != 0))
+                noteChatSyncPeer(juce::String::fromUTF8(userNameRaw));
             const juce::String normName = canonicalDelayUserKey(juce::String::fromUTF8(userNameRaw));
             bool isKnownNjPlusUser = false;
             PeerMultiChanInfo peerInfo;
@@ -9081,17 +9130,18 @@ int NinjamVst3AudioProcessor::ensureRawIntervalSyncFallbackSubscriptions()
                 }
             }
 
-            // Subscribe only when the peer actually advertised the hidden control flag
-            // (or was already identified as NJ+). Legacy clients never advertise this
+            // Older NJ+ versions still send control data on this channel. Subscribe only
+            // when the peer advertised the hidden flag. Legacy clients never advertise this
             // carrier, so their channel state is left untouched.
             njplus_debug_log("SUBSCAN user=%d name='%s' hasPeerInfo=%d multiChan=%d controlCarrier=%d isKnownNJPlus=%d", userIndex, userNameRaw, hasPeerInfo, peerInfo.isMultiChan, hasAdvertisedControlCarrier, isKnownNjPlusUser);
-            if (hasAdvertisedControlCarrier || isKnownNjPlusUser)
-                ensureSubscription(kNinjamPlusControlChannelIndex, kNinjamZapVideoOnlyChannelFlag, "", false);
+            if (hasAdvertisedControlCarrier)
+                ensureSubscription(kNinjamPlusSharedChannelIndex, kNinjamZapVideoOnlyChannelFlag, "", false);
 
             if (hasPeerInfo)
             {
                 const int opusBaseChannel = juce::jlimit(1, 31, peerInfo.opusBaseChannel);
-                ensureSubscription(opusBaseChannel, 0, "Opus", true);
+                ensureSubscription(opusBaseChannel, 0, opusBaseChannel == kOpusMultichannelBaseIndex
+                                                           ? kSharedOpusChannelName : "Opus", true);
 
                 bool ch0Subscribed = false;
                 const char* ch0Name = ninjamClient.GetUserChannelState(userIndex, 0,
@@ -9117,13 +9167,15 @@ int NinjamVst3AudioProcessor::ensureRawIntervalSyncFallbackSubscriptions()
                 {
                     const int njChannel = opusBaseChannel + ch;
                     bool subscribed = false;
+                    int laneFlags = 0;
                     const char* laneName = ninjamClient.GetUserChannelState(userIndex, njChannel,
                                                                             &subscribed,
                                                                             nullptr, nullptr,
                                                                             nullptr, nullptr,
                                                                             nullptr,
-                                                                            nullptr);
-                    if (laneName != nullptr && subscribed)
+                                                                            &laneFlags);
+                    // Voice can sit right after the Opus lane and must stay audible.
+                    if (laneName != nullptr && subscribed && (laneFlags & 2) == 0)
                     {
                         ninjamClient.SetUserChannelState(userIndex, njChannel,
                                                          true, false,
@@ -9256,9 +9308,14 @@ int NinjamVst3AudioProcessor::getNinjamZapVideoChannelIndex() const
     const bool opusLanesFit = serverMaxLocalChannels > kOpusMultichannelBaseIndex;
     const int maxFittedLocalChannels = opusLanesFit ? maxLocalChannels : 1;
     const int numCh = juce::jlimit(1, maxFittedLocalChannels, getEffectiveLocalChannelCount());
-    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && isTransmittingLocal() && opusLanesFit;
-    return multiChanAuto ? kNinjamPlusControlChannelIndex
-                         : kOpusMultichannelBaseIndex;
+    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && isTransmittingLocal() && opusLanesFit && !voiceOccupiesSharedChannel();
+    if (serverMaxLocalChannels > kVoiceChatChannelIndex + 1)
+        return kVoiceChatChannelIndex + 1;
+    if (serverMaxLocalChannels > kVoiceChatChannelIndex && !voiceChatMode)
+        return kVoiceChatChannelIndex;
+    // The idle marker already uses the hidden video flag, so video can share it.
+    return multiChanAuto || voiceOccupiesSharedChannel() || serverMaxLocalChannels <= kNinjamPlusSharedChannelIndex
+        ? -1 : kNinjamPlusSharedChannelIndex;
 }
 
 void NinjamVst3AudioProcessor::configureNinjamZapVideoLocalChannel()
@@ -11058,14 +11115,14 @@ void NinjamVst3AudioProcessor::launchVideoSession(const juce::String& requestedR
                              .withParameter("helperVersion", getVersionString())
                              .withParameter("cacheBust", juce::String((juce::int64)juce::Time::getMillisecondCounter()));
 
-        // Force TURN relay + TCP to bypass UDP blocking.
+        // Force TURN relay. Leave out "tcp": it discards the UDP relays, while
+        // ICE already falls back to the TLS relay on 443 when UDP is blocked.
         // Triggered by Mobile Hotspot Mode (which also adds redundant sync tag
         // retransmissions) or by VDO TURN Mode on its own.
         if (mobileHotspotModeEnabled.load(std::memory_order_relaxed)
             || vdoTurnModeEnabled.load(std::memory_order_relaxed))
         {
-            helperUrl = helperUrl.withParameter("relay", "")
-                                 .withParameter("tcp", "");
+            helperUrl = helperUrl.withParameter("relay", "");
         }
         {
             juce::ScopedLock lock(chatLock);
@@ -11127,13 +11184,12 @@ void NinjamVst3AudioProcessor::launchVideoSession(const juce::String& requestedR
              .withParameter("buffer2", "0")
              .withParameter("buffer", juce::String(launchBufferMs));
 
-    // Force TURN relay + TCP to bypass UDP blocking.
+    // Force TURN relay, keeping both UDP and TLS relays available to ICE.
     // Triggered by Mobile Hotspot Mode or VDO TURN Mode independently.
     if (mobileHotspotModeEnabled.load(std::memory_order_relaxed)
         || vdoTurnModeEnabled.load(std::memory_order_relaxed))
     {
-        url = url.withParameter("relay", "")
-                 .withParameter("tcp", "");
+        url = url.withParameter("relay", "");
     }
     {
         juce::ScopedLock lock(chatLock);
@@ -13840,47 +13896,29 @@ float NinjamVst3AudioProcessor::getLocalPeakRight() const
     return localPeakR.load();
 }
 
+bool NinjamVst3AudioProcessor::serverRelaysSideSignals() const
+{
+#if NINJAMPLUS_ENABLE_INTEGRATION_TESTS
+    if (integrationForcePrivateSignals.load(std::memory_order_relaxed))
+        return false;
+#endif
+    return ninjamSideSignalServerSupported.load(std::memory_order_relaxed)
+        || ninjamClient.GetServerVideoSupported();
+}
+
 void NinjamVst3AudioProcessor::sendSideSignal(const juce::String& target, const juce::String& type, const juce::String& payload)
 {
     {
         const juce::ScopedLock clientLock(ninjamClientLock);
-        const bool serverSupportsSideSignal = ninjamSideSignalServerSupported.load(std::memory_order_relaxed)
-                                           || ninjamClient.GetServerVideoSupported();
-        if (serverSupportsSideSignal)
+        if (serverRelaysSideSignals())
         {
             const char* tgt = target.isNotEmpty() ? target.toRawUTF8() : "*";
             ninjamClient.ChatMessage_Send("SIDE_SIGNAL", tgt, type.toRawUTF8(), payload.toRawUTF8());
             return;
         }
     }
-    // Vanilla NINJAM servers silently drop the SIDE_SIGNAL command. Fall back
-    // to carriers that never surface in vanilla ReaNINJAM chat: the sync
-    // fourcc on the interval channel, then targeted private messages between
-    // peers that run this client.
-    if (!sendIntervalChannelSignal(type, payload))
-        sendPrivateChatSideSignal(type, payload, target);
-}
-
-bool NinjamVst3AudioProcessor::sendIntervalChannelSignal(const juce::String& type, const juce::String& payload)
-{
-    juce::DynamicObject::Ptr wrapper = new juce::DynamicObject();
-    wrapper->setProperty("sig", type);
-    wrapper->setProperty("data", payload);
-    const juce::String msg = juce::JSON::toString(juce::var(wrapper.get()));
-    const int payloadBytes = (int)msg.getNumBytesAsUTF8();
-
-    const juce::ScopedLock clientLock(ninjamClientLock);
-    if (ninjamClient.GetStatus() != NJClient::NJC_STATUS_OK)
-        return false;
-    if (kSyncSignalChannelIndex < serverMaxLocalChannelsCached.load(std::memory_order_relaxed)
-        && ninjamClient.SendRawIntervalItem(kSyncSignalChannelIndex, kSyncSignalFourcc, msg.toRawUTF8(), payloadBytes) == 0)
-        return true;
-    // Servers that only allow one local channel have no hidden control
-    // channel; smuggle the signal through the audio channel under the sync
-    // fourcc instead. Servers relay unknown fourccs transparently and
-    // vanilla clients discard unknown interval payloads without rendering
-    // anything.
-    return ninjamClient.SendRawIntervalItem(0, kSyncSignalFourcc, msg.toRawUTF8(), payloadBytes) == 0;
+    // Vanilla NINJAM servers silently drop the SIDE_SIGNAL command.
+    sendPrivateChatSideSignal(type, payload, target);
 }
 
 void NinjamVst3AudioProcessor::noteChatSyncPeer(const juce::String& sender)
@@ -13923,6 +13961,21 @@ bool NinjamVst3AudioProcessor::sendPrivateChatSideSignal(const juce::String& typ
     }
     if (recipients.isEmpty())
         return false;
+    if (type == "mobileHotspotKeepalive" && recipients.size() > 1)
+        recipients.removeRange(1, recipients.size() - 1); // any traffic keeps the link open
+
+    {
+        // Some callers use both signal functions so either transport works.
+        // Here they are the same transport, so send identical messages once.
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        const juce::ScopedLock lock(chatSyncPeerLock);
+        if (msg == lastPrivateSignalText && nowMs - lastPrivateSignalSentMs < 100.0)
+            return true;
+        lastPrivateSignalText = msg;
+        lastPrivateSignalSentMs = nowMs;
+        for (const auto& recipient : recipients)
+            privateSignalRecipients.insert(recipient);
+    }
 
     // PRIVMSG is delivered by the server only to the named user, so vanilla
     // ReaNINJAM clients are never sent these payloads and can never display
@@ -13954,39 +14007,15 @@ void NinjamVst3AudioProcessor::sendIntervalSignal(const juce::String& type, cons
             || ninjamZapVideoEnabled.load(std::memory_order_relaxed)))
         return;
 
-    const bool useSideSignal = ninjamSideSignalServerSupported.load(std::memory_order_relaxed)
-                            || ninjamClient.GetServerVideoSupported();
-    if (useSideSignal)
-        ninjamSideSignalServerSupported.store(true, std::memory_order_relaxed);
-
-    // Wrap in {"sig":type, "data":payload} so the receiver knows the type.
-    juce::DynamicObject::Ptr wrapper = new juce::DynamicObject();
-    wrapper->setProperty("sig", type);
-    wrapper->setProperty("data", payload);
-    const juce::String msg = juce::JSON::toString(juce::var(wrapper.get()));
-
-    if (useSideSignal)
+    if (serverRelaysSideSignals())
     {
+        ninjamSideSignalServerSupported.store(true, std::memory_order_relaxed);
         const char* tgt = target.isNotEmpty() ? target.toRawUTF8() : "*";
         ninjamClient.ChatMessage_Send("SIDE_SIGNAL", tgt, type.toRawUTF8(), payload.toRawUTF8());
         return;
     }
 
-    // All NJ+ raw metadata stays on the hidden control channel; channel 0 is audio-only.
-    // When the server cannot host the hidden control channel (or rejects the
-    // upload), fall back to carriers that never surface in vanilla
-    // ReaNINJAM chat: smuggle through the audio channel under the sync
-    // fourcc, else targeted private messages between peers that run this
-    // client.
-    if (kSyncSignalChannelIndex < serverMaxLocalChannelsCached.load(std::memory_order_relaxed))
-    {
-        const int result = ninjamClient.SendRawIntervalItem(kSyncSignalChannelIndex, kSyncSignalFourcc, msg.toRawUTF8(), (int)msg.getNumBytesAsUTF8());
-        if (result == 0)
-            return;
-        logIntervalPerf("interval sync raw send failed type=" + type + " result=" + juce::String(result));
-    }
-    if (ninjamClient.SendRawIntervalItem(0, kSyncSignalFourcc, msg.toRawUTF8(), (int)msg.getNumBytesAsUTF8()) == 0)
-        return;
+    // NINJAM channels carry audio only: raw metadata there disturbed other clients.
     sendPrivateChatSideSignal(type, payload, target);
 }
 
@@ -14210,9 +14239,12 @@ int NinjamVst3AudioProcessor::getSpreadOutputStartPair() const
 
 void NinjamVst3AudioProcessor::setMobileHotspotModeEnabled(bool shouldEnable)
 {
-    mobileHotspotModeEnabled.store(shouldEnable, std::memory_order_relaxed);
+    const bool changed = mobileHotspotModeEnabled.exchange(shouldEnable, std::memory_order_relaxed) != shouldEnable;
     if (!shouldEnable)
         lastMobileHotspotHeartbeatSendMs = 0.0;
+    // TURN Mode already forces the relay, so this toggle changes nothing then.
+    if (changed && !vdoTurnModeEnabled.load(std::memory_order_relaxed))
+        notifyVideoRoomReopenNeeded();
 }
 
 bool NinjamVst3AudioProcessor::isMobileHotspotModeEnabled() const
@@ -14243,26 +14275,62 @@ void NinjamVst3AudioProcessor::beginNtpSyncAttempt(bool announceResult)
     if (ntpSyncInProgress.exchange(true, std::memory_order_acq_rel))
         return;
     lastNtpSyncAttemptMs = juce::Time::getMillisecondCounterHiRes();
-    const bool isRetry = ++ntpSyncAttemptCount > 1;
-    ntpSyncFuture = std::async(std::launch::async, [this, announceResult, isRetry]() {
+    const bool wasSynced = ntpSynced.load(std::memory_order_acquire);
+    const bool isRecovery = ++ntpSyncAttemptCount > 1 && !wasSynced;
+    ntpSyncFuture = std::async(std::launch::async, [this, announceResult, wasSynced, isRecovery]() {
         if (ntpClient.sync())
         {
             ntpOffsetMs.store(ntpClient.getOffsetMs(), std::memory_order_release);
+            ntpSyncWallMinusMonotonicMs.store((double)juce::Time::currentTimeMillis()
+                                              - juce::Time::getMillisecondCounterHiRes(), std::memory_order_release);
             ntpSynced.store(true, std::memory_order_release);
-            if (announceResult || isRetry)
-                addSystemChatLine(juce::String(isRetry ? "NTP clock sync recovered" : "NTP clock sync complete")
+            if (announceResult || isRecovery)
+                addSystemChatLine(juce::String(isRecovery ? "NTP clock sync recovered" : "NTP clock sync complete")
                                   + " (offset " + juce::String(ntpClient.getOffsetMs(), 1) + "ms, "
                                   + juce::String(ntpClient.getRespondedServerCount())
                                   + " servers).");
         }
-        else
+        else if (wasSynced)
         {
-            ntpSynced.store(false, std::memory_order_release);
+            // The previous offset stays valid until the system clock is adjusted,
+            // which maintainNtpSync() detects separately.
             if (announceResult)
-                addSystemChatLine("NTP clock sync failed - VDO sync will not be available.");
+                addSystemChatLine("NTP clock recheck failed - keeping the previous clock offset.");
+        }
+        else if (announceResult)
+        {
+            addSystemChatLine("NTP clock sync failed - cameras will use interval timing until it recovers.");
         }
         ntpSyncInProgress.store(false, std::memory_order_release);
     });
+}
+
+void NinjamVst3AudioProcessor::maintainNtpSync()
+{
+    if (ntpSyncInProgress.load(std::memory_order_acquire))
+        return;
+
+    constexpr double retryIntervalMs = 30000.0;
+    constexpr double recheckIntervalMs = 600000.0;
+    constexpr double clockStepThresholdMs = 100.0;
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    if (ntpSynced.load(std::memory_order_acquire))
+    {
+        const double wallMinusMonotonicMs = (double)juce::Time::currentTimeMillis() - nowMs;
+        if (std::abs(wallMinusMonotonicMs - ntpSyncWallMinusMonotonicMs.load(std::memory_order_acquire))
+            > clockStepThresholdMs)
+        {
+            // The system clock moved, so timestamps built from the old offset
+            // would be wrong. Use interval timing until the new sync completes.
+            ntpSynced.store(false, std::memory_order_release);
+            beginNtpSyncAttempt(false);
+            return;
+        }
+    }
+
+    const double intervalMs = ntpSynced.load(std::memory_order_acquire) ? recheckIntervalMs : retryIntervalMs;
+    if (lastNtpSyncAttemptMs <= 0.0 || nowMs - lastNtpSyncAttemptMs >= intervalMs)
+        beginNtpSyncAttempt(false);
 }
 
 bool NinjamVst3AudioProcessor::isNtpSyncInProgress() const
@@ -14277,7 +14345,27 @@ double NinjamVst3AudioProcessor::getNtpOffsetMs() const
 
 void NinjamVst3AudioProcessor::setVdoTurnModeEnabled(bool shouldEnable)
 {
-    vdoTurnModeEnabled.store(shouldEnable, std::memory_order_relaxed);
+    const bool changed = vdoTurnModeEnabled.exchange(shouldEnable, std::memory_order_relaxed) != shouldEnable;
+    if (changed && !mobileHotspotModeEnabled.load(std::memory_order_relaxed))
+        notifyVideoRoomReopenNeeded();
+}
+
+void NinjamVst3AudioProcessor::notifyVideoRoomReopenNeeded()
+{
+    if (!videoHelperRunning.load(std::memory_order_relaxed))
+        return;
+
+    // The relay setting is part of the room URL. Always show this, even when
+    // system chat logs are hidden, because the toggle has no effect until then.
+    juce::ScopedLock lock(chatLock);
+    chatHistory.add("Video connection mode changed. Close the video page and click Video Room again to apply it.");
+    chatSenders.add("");
+    chatRevision.fetch_add(1);
+    if (chatHistory.size() > 100)
+    {
+        chatHistory.removeRange(0, chatHistory.size() - 100);
+        chatSenders.removeRange(0, juce::jmax(0, chatSenders.size() - 100));
+    }
 }
 
 bool NinjamVst3AudioProcessor::isVdoTurnModeEnabled() const
@@ -14391,10 +14479,10 @@ int NinjamVst3AudioProcessor::getCodecMode() const
     const bool opusLanesFit = serverMaxLocalChannels > kOpusMultichannelBaseIndex;
     const int maxFittedLocalChannels = opusLanesFit ? maxLocalChannels : 1;
     const int numCh = juce::jlimit(1, maxFittedLocalChannels, getEffectiveLocalChannelCount());
-    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && opusLanesFit;
+    const bool multiChanAuto = numCh > 1 && opusSyncAvailable.load() && opusLanesFit && !voiceOccupiesSharedChannel();
     if (!multiChanAuto)
         return 0;
-    // Mixed mode: Vorbis ch0, hidden control ch1, Opus multichannel carrier ch2.
+    // Mixed mode: Vorbis ch0, Opus multichannel carrier ch1.
     return 1;
 }
 
@@ -19546,7 +19634,10 @@ void NinjamVst3AudioProcessor::processSyncSignal(const juce::String& sender, con
                         pending.audioBpm = remoteAudioBpm;
                         pending.audioBpi = remoteAudioBpi;
                     }
-                    pending.ntpSynced = remoteNtpSynced && std::isfinite(captureNtpMs) && captureNtpMs > 0.0;
+                    // Both clocks are needed to compare NTP times. Without ours,
+                    // measure the tag with the interval timing used for older peers.
+                    pending.ntpSynced = remoteNtpSynced && ntpSynced.load(std::memory_order_acquire)
+                        && std::isfinite(captureNtpMs) && captureNtpMs > 0.0;
                 }
                 if (shouldStorePending)
                 {
@@ -19786,6 +19877,18 @@ void NinjamVst3AudioProcessor::ChatMessage_Callback(void* userData, NJClient* in
                     capsText = capsText.substring(1).trim();
                 applyServerCaps(capsText);
                 return;
+            }
+            if (cmd == "MSG" && sender.isEmpty()
+                && (messageText.startsWith("No such user: ") || messageText == "No PRIVMSG permission"))
+            {
+                // Server reply to one of our hidden messages, not to the user.
+                const juce::ScopedLock lock(self->chatSyncPeerLock);
+                const juce::String missingName = messageText.fromFirstOccurrenceOf("No such user: ", false, false);
+                if (missingName.isEmpty()
+                        ? self->lastPrivateSignalSentMs > 0.0
+                            && juce::Time::getMillisecondCounterHiRes() - self->lastPrivateSignalSentMs < 5000.0
+                        : self->privateSignalRecipients.count(missingName) != 0)
+                    return;
             }
             if (messageText.startsWith(opusSyncChatPrefix))
             {
@@ -20120,7 +20223,7 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
     const bool opusSchemeFits = serverMaxLocalChannelsForBlock > kOpusMultichannelBaseIndex;
     const int maxEffectiveLocalChannels = opusSchemeFits ? maxLocalChannels : 1;
     // The opus multistream carries all configured virtual channels packed into the single
-    // carrier lane (ch2). They do not consume additional NINJAM channels, so the virtual
+    // carrier lane (ch1). They do not consume additional NINJAM channels, so the virtual
     // count must not be capped by how many input channels the device provides - sources can
     // be shared or left silent for channels beyond the physical inputs.
     int actualLocal = juce::jlimit(1, maxEffectiveLocalChannels, requestedLocal);
@@ -20661,12 +20764,12 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
     }
 
     // Determine active encoding mode:
-    // - multiChanAuto: >1 local channels + NJ+ peers -> Vorbis ch0, control ch1, Opus ch2
+    // - multiChanAuto: >1 local channels + NJ+ peers -> Vorbis ch0, Opus ch1
     // - otherwise:     Vorbis only, single channel (mix folded into ch0 above)
     const int serverMaxLocalChannelsForAudio = serverMaxLocalChannelsForBlock;
     const int configuredLocalChannelsForAudio = juce::jmax(1, actualLocal);
     const bool opusLanesFitAudio = serverMaxLocalChannelsForAudio > kOpusMultichannelBaseIndex;
-    const bool multiChanAuto = configuredLocalChannelsForAudio > 1 && opusSyncAvailable.load() && isTransmittingLocal() && opusLanesFitAudio;
+    const bool multiChanAuto = configuredLocalChannelsForAudio > 1 && opusSyncAvailable.load() && isTransmittingLocal() && opusLanesFitAudio && !voiceOccupiesSharedChannel();
     {
         static int s_blockLogCounter = 0;
         static int s_lastBlockState = -1;
@@ -23069,9 +23172,39 @@ void NinjamVst3AudioProcessor::applyRemoteLatencyMeasurement(
             || playbackNtpMs < earliestVdoSyncCaptureNtpMs)
             return;
     }
-    if (remoteNtpBufferAppliedByUser.count(senderKey) != 0
-        || (canonicalSenderKey.isNotEmpty() && remoteNtpBufferAppliedByUser.count(canonicalSenderKey) != 0))
-        return;
+    constexpr int significantDelayShiftMs = 200;
+    const auto currentDelayIt = remoteLatencyFirmDelayMsByUser.find(senderKey);
+    const bool hasNtpBuffer = remoteNtpBufferAppliedByUser.count(senderKey) != 0
+        || (canonicalSenderKey.isNotEmpty() && remoteNtpBufferAppliedByUser.count(canonicalSenderKey) != 0);
+    if (hasNtpBuffer)
+    {
+        if (!pending.ntpSynced || !authoritative)
+            return;
+        // Dropouts and sound card drift move the playback phase after the first
+        // measurement. Rebuffer only when three consecutive recordings agree on
+        // a new delay, so one bad reading cannot flush a synchronized camera.
+        constexpr size_t confirmingReadings = 3;
+        constexpr int maximumReadingSpreadMs = 150;
+        auto& shiftReadings = remoteNtpBufferAppliedByUser[senderKey];
+        if (currentDelayIt != remoteLatencyFirmDelayMsByUser.end())
+        {
+            if (std::abs(correctedDelayMs - currentDelayIt->second) <= significantDelayShiftMs)
+            {
+                shiftReadings.clear();
+                return;
+            }
+            shiftReadings.push_back(correctedDelayMs);
+            while (shiftReadings.size() > confirmingReadings)
+                shiftReadings.pop_front();
+            if (shiftReadings.size() < confirmingReadings)
+                return;
+            std::vector<int> sortedReadings(shiftReadings.begin(), shiftReadings.end());
+            std::sort(sortedReadings.begin(), sortedReadings.end());
+            if (sortedReadings.back() - sortedReadings.front() > maximumReadingSpreadMs)
+                return;
+            correctedDelayMs = sortedReadings[sortedReadings.size() / 2];
+        }
+    }
     if (!authoritative)
     {
         // Estimates never block a later GUID-exact measurement, and are
@@ -23082,13 +23215,25 @@ void NinjamVst3AudioProcessor::applyRemoteLatencyMeasurement(
             return;
     }
     if (!pending.ntpSynced && !isFirstAppliedDelay)
-        return;
-    if (pending.ntpSynced)
     {
-        auto& appliedByUser = authoritative ? remoteNtpBufferAppliedByUser : remoteNtpBufferEstimatedByUser;
-        appliedByUser[senderKey] = true;
+        // Same thresholds as the beat estimate: enough smoothed readings and a
+        // shift large enough to justify rebuffering.
+        if (currentDelayIt == remoteLatencyFirmDelayMsByUser.end()
+            || remoteLatencyAverageByUser[senderKey].sampleCount < 8
+            || std::abs(correctedDelayMs - currentDelayIt->second) <= significantDelayShiftMs)
+            return;
+    }
+    if (pending.ntpSynced && authoritative)
+    {
+        remoteNtpBufferAppliedByUser[senderKey].clear();
         if (canonicalSenderKey.isNotEmpty())
-            appliedByUser[canonicalSenderKey] = true;
+            remoteNtpBufferAppliedByUser[canonicalSenderKey].clear();
+    }
+    else if (pending.ntpSynced)
+    {
+        remoteNtpBufferEstimatedByUser[senderKey] = true;
+        if (canonicalSenderKey.isNotEmpty())
+            remoteNtpBufferEstimatedByUser[canonicalSenderKey] = true;
     }
 
     remoteLatencyFirmDelayMsByUser[senderKey] = correctedDelayMs;
@@ -23581,16 +23726,9 @@ void NinjamVst3AudioProcessor::timerCallback()
     vst3PluginRack.collectRetired();
     setLatencySamples(reportedOutputLatencySamples);
 
-    // Retry NTP clock sync periodically while it remains unsynced. The
-    // initial attempt runs at startup and on connect; without this retry a
-    // transient failure would disable VDO sync until the next reconnect.
-    if (!ntpSynced.load(std::memory_order_acquire)
-        && !ntpSyncInProgress.load(std::memory_order_acquire))
-    {
-        const double ntpRetryNowMs = juce::Time::getMillisecondCounterHiRes();
-        if (lastNtpSyncAttemptMs <= 0.0 || (ntpRetryNowMs - lastNtpSyncAttemptMs) >= 30000.0)
-            beginNtpSyncAttempt(false);
-    }
+    // Retry a failed clock sync, and recheck a working one so long sessions
+    // do not keep a stale offset.
+    maintainNtpSync();
 
     const double timerStartMs = juce::Time::getMillisecondCounterHiRes();
     juce::String intervalPerfDetails;
@@ -23689,8 +23827,7 @@ void NinjamVst3AudioProcessor::timerCallback()
         serverSupportsZapVideo = status == NJClient::NJC_STATUS_OK && ninjamClient.GetServerVideoSupported();
     }
     ninjamZapServerVideoSupported.store(serverSupportsZapVideo, std::memory_order_relaxed);
-    serverSupportsSideSignal = status == NJClient::NJC_STATUS_OK
-        && (serverSupportsZapVideo || ninjamSideSignalServerSupported.load(std::memory_order_relaxed));
+    serverSupportsSideSignal = status == NJClient::NJC_STATUS_OK && serverRelaysSideSignals();
     if (serverSupportsSideSignal)
         ninjamSideSignalServerSupported.store(true, std::memory_order_relaxed);
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
@@ -23849,11 +23986,11 @@ void NinjamVst3AudioProcessor::timerCallback()
             njplus_debug_log("CONNECT serverMaxLocalChannels=%d user='%s'", serverMaxLocalChannels, currentUser.toRawUTF8());
             juce::String serverChannelMessage = "Server allows " + juce::String(serverMaxLocalChannels)
                 + " local channel" + (serverMaxLocalChannels == 1 ? "" : "s")
-                + ". NINJAMplus indices: audio 0, hidden control 1, Opus 2, voice 3.";
-            if (serverMaxLocalChannels <= kNinjamPlusControlChannelIndex)
-                serverChannelMessage << " Hidden control and Opus cannot fit on this server; voice can only replace audio index 0 while voice mode is enabled.";
+                + ". NINJAMplus channels: audio 0, multichannel 1, voice 2.";
+            if (serverMaxLocalChannels <= kNinjamPlusSharedChannelIndex)
+                serverChannelMessage << " Multichannel cannot fit on this server, and voice replaces the audio channel while voice mode is on.";
             else if (serverMaxLocalChannels <= kVoiceChatChannelIndex)
-                serverChannelMessage << " Dedicated voice may not fit; voice falls back to audio index 0 while voice mode is enabled.";
+                serverChannelMessage << " Voice and multichannel share channel 1 on this server, so multichannel pauses while voice mode is on.";
             addSystemChatLine(serverChannelMessage);
             pendingConnectNameAttempt = 0;
             opusSyncServerSupported.store(false);
@@ -24067,7 +24204,9 @@ void NinjamVst3AudioProcessor::timerCallback()
             if (localIntervalStartMsByInterval.find(displayInterval) == localIntervalStartMsByInterval.end())
                 localIntervalStartMsByInterval[displayInterval] = nowMs;
         }
-        if (nowMs - lastOpusSupportBroadcastMs >= 1500.0)
+        // Private messages go to each peer separately, so send them less often.
+        // Peers expire after 6.5 seconds.
+        if (nowMs - lastOpusSupportBroadcastMs >= (serverSupportsSideSignal ? 1500.0 : 3000.0))
         {
             stepStartMs = juce::Time::getMillisecondCounterHiRes();
             broadcastOpusSyncSupport();
