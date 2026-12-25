@@ -30,6 +30,8 @@ public:
         repaint();
     }
 
+    void setTint(float newAlpha) { tintAlpha = newAlpha; }
+
     void setFallbackColour(juce::Colour newColour)
     {
         fallbackColour = newColour;
@@ -43,11 +45,15 @@ public:
             g.drawImageWithin(image, 0, 0, getWidth(), getHeight(), juce::RectanglePlacement::fillDestination);
         else
             g.fillAll(fallbackColour);
+
+        if (tintAlpha > 0.0f)
+            g.fillAll(juce::Colours::black.withAlpha(tintAlpha));
     }
 
 private:
     juce::Image image;
     juce::Colour fallbackColour { juce::Colour(0xff222222) };
+    float tintAlpha = 0.0f;
 };
 
 class IntervalDisplayComponent : public juce::Component
@@ -1623,6 +1629,7 @@ public:
 
     void setAbletonHostedMode(bool hosted, int currentPreset, std::function<void(int)> onPresetChanged);
     void setBackgroundImage(juce::Image img);
+    int getPreferredContentWidth() const;
     void setPoppedOut(bool poppedOut);
     bool isPoppedOut() const { return poppedOut; }
 
@@ -2884,6 +2891,21 @@ public:
 private:
     NinjamVst3AudioProcessor& audioProcessor;
     IntervalDisplayComponent intervalDisplay;
+
+    // --- Declutter GUI ---
+    juce::TextButton hideCrapButton { "Hide the crap" };
+    juce::TextButton bpiPopoutButton { "BPI" };
+    std::unique_ptr<juce::DocumentWindow> bpiWindow;
+    EditorBackgroundComponent mixerBackground;
+    juce::Image mixerImage;
+    bool mixerImageFromFile = false;
+    void relayoutNow();
+    void setCrapHidden(bool hidden);
+    void collapseHiddenControls();
+    void enforceHiddenFeaturesOff();
+    void bpiPopoutClicked();
+    void openBpiWindow();
+    void resizeMixerPopoutToContent();
     juce::TooltipWindow tooltipWindow{ this, 600 };
     
     // UI components
