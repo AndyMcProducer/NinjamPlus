@@ -277,6 +277,15 @@ public:
        #endif
 
         updateContent();
+
+       #if JUCE_LINUX || JUCE_BSD
+        // Linux window managers can resize or maximise the window directly, so
+        // publish real limits instead of the fixed size JUCE advertises by default.
+        setTitleBarButtonsRequired (DocumentWindow::allButtons, false);
+        setConstrainer (&windowConstrainer);
+        setResizable (true, false);
+       #endif
+
         centreWithSize (getWidth(), getHeight());
         setVisible (true);
     }
@@ -308,10 +317,43 @@ public:
 
     void resized() override
     {
+        updateWindowLimits();
         DocumentWindow::resized();
     }
 
+   #if JUCE_LINUX || JUCE_BSD
+    int getDesktopWindowStyleFlags() const override
+    {
+        // JUCE omits this flag on Linux, which makes it publish min size == max size.
+        auto flags = DocumentWindow::getDesktopWindowStyleFlags();
+        return isResizable() ? (flags | ComponentPeer::windowIsResizable) : flags;
+    }
+   #endif
+
 private:
+    // Mirrors the editor's size limits, allowing for its scale and the native frame.
+    void updateWindowLimits()
+    {
+        auto* processor = getAudioProcessor();
+        auto* editor = processor != nullptr ? processor->getActiveEditor() : nullptr;
+        auto* limits = editor != nullptr ? editor->getConstrainer() : nullptr;
+        if (limits == nullptr)
+            return;
+
+        auto border = getContentComponentBorder();
+        if (auto* peer = getPeer())
+            if (const auto frame = peer->getFrameSizeIfPresent())
+                border = frame->addedTo (border);
+
+        const auto scale = editor->getTransform().getScaleFactor();
+        const auto w = border.getLeftAndRight();
+        const auto h = border.getTopAndBottom();
+        windowConstrainer.setSizeLimits (roundToInt ((float) limits->getMinimumWidth()  * scale) + w,
+                                         roundToInt ((float) limits->getMinimumHeight() * scale) + h,
+                                         roundToInt ((float) limits->getMaximumWidth()  * scale) + w,
+                                         roundToInt ((float) limits->getMaximumHeight() * scale) + h);
+    }
+
     class MainContentComponent : public Component,
                                  private ComponentListener
     {
@@ -356,8 +398,16 @@ private:
 
         void resized() override
         {
-            if (editor != nullptr)
+            if (editor == nullptr)
+                return;
+
+            // When the editor started the resize, only the window needs to follow.
+            // Otherwise the window itself was resized and the editor must fill it.
+            if (editorIsResizing)
                 editor->setTopLeftPosition (0, 0);
+            else
+                editor->setBoundsConstrained (editor->getLocalArea (this, getLocalBounds())
+                                                  .withPosition (0, 0));
         }
 
     private:
@@ -371,12 +421,15 @@ private:
             if (editor == nullptr)
                 return;
 
-            const auto rect = editor->getLocalArea (this, editor->getLocalBounds());
+            const ScopedValueSetter<bool> scope (editorIsResizing, true);
+            owner.updateWindowLimits();
+            const auto rect = getLocalArea (editor.get(), editor->getLocalBounds());
             setSize (rect.getWidth(), rect.getHeight());
         }
 
         NinjamStandaloneFilterWindow& owner;
         std::unique_ptr<AudioProcessorEditor> editor;
+        bool editorIsResizing = false;
     };
 
 public:
@@ -479,6 +532,7 @@ public:
                          ModalCallbackFunction::forComponent (menuCallback, this));
     }
 
+    ComponentBoundsConstrainer windowConstrainer;
     std::unique_ptr<NinjamStandalonePluginHolder> pluginHolder;
 };
 

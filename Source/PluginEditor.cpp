@@ -13172,8 +13172,8 @@ void NinjamVst3AudioProcessorEditor::savePersistentSettingsToDisk(bool includePr
             const auto screenBounds = topLevel->getScreenBounds();
             props.setValue("editorWindowX", screenBounds.getX());
             props.setValue("editorWindowY", screenBounds.getY());
-            props.setValue("editorWindowW", juce::jlimit(1024, 2200, screenBounds.getWidth()));
-            props.setValue("editorWindowH", juce::jlimit(600, 1500, screenBounds.getHeight()));
+            props.setValue("editorWindowW", juce::jlimit(1024, 2200, getWidth()));
+            props.setValue("editorWindowH", juce::jlimit(600, 1500, getHeight()));
 
             // Remember which screen the window was on
             const auto& screens = juce::Desktop::getInstance().getDisplays();
