@@ -256,6 +256,14 @@
             background: #000;
             overflow: hidden;
         }
+        /* Out of the layout, but still connected so it can return at once. */
+        .obs-tile.offline {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+            pointer-events: none;
+        }
         .obs-tile iframe {
             width: 100%;
             height: 100%;
@@ -568,7 +576,10 @@
             lastRosterRevision: '',
             recentVdoPeerSyncEvents: {},
             bufferRefreshSequence: 0,
-            rosterTimerId: 0
+            rosterTimerId: 0,
+            peerStateTimerId: 0,
+            peerDownSinceByStreamId: {},
+            localUserKey: ''
         };
 
         const manualOffsetsMs = {};
@@ -577,6 +588,11 @@
 		const vdoLatencyMaxStepMs = 50;
 		const bufferApplyDebounceMs = 150;
 		const bufferApplyDeadbandMs = 5;
+		const obsPeerStatePollMs = 500;
+		const obsPeerDownGraceMs = 1000;
+		// A live peer answers connectivity checks at least every 2.5 seconds,
+		// even with its camera muted, so longer silence means it is gone.
+		const obsPeerSilentMs = 3000;
 
         if (!appState.intervalSource) {
             appState.intervalSource = window.location.origin + '/intervals';
@@ -774,6 +790,13 @@
             if (!key) {
                 return false;
             }
+            // The scene follows camera connections. A NINJAM roster change must not
+            // tear down and reload a camera that VDO still reports as connected.
+            if (appState.obsMode && getUserCameraTargets(key).some(function (target) {
+                return Object.prototype.hasOwnProperty.call(vdoState.announcedStreams, target.streamId);
+            })) {
+                return false;
+            }
             Object.keys(vdoState.knownStreams).forEach(function (streamId) {
                 if (vdoState.knownStreams[streamId].userKey === key) delete vdoState.knownStreams[streamId];
             });
@@ -931,6 +954,16 @@
             );
         }
 
+        // The scene shows the local camera too. It has no NINJAM route to wait for.
+        // A remote user with the same name keeps that user's measured delay.
+        function isLocalObsUser(userKey) {
+            const key = normalizeUserId(userKey);
+            if (!appState.obsMode || !key || typeof ninjamSync.userLastSeenAt[key] === 'number') {
+                return false;
+            }
+            return key === normalizeUserId(vdoState.localUserKey || appState.vdoSyncUserKey || appState.label);
+        }
+
         function resolveUserKeyFromLabel(label) {
             vdoState.lastResolveSource = '';
             vdoState.lastResolveDiagnostic = '';
@@ -942,6 +975,14 @@
             if (trackedUsers.indexOf(normalizedLabel) >= 0) {
                 vdoState.lastResolveSource = 'exact-label';
                 return normalizedLabel;
+            }
+            // Do not let fuzzy matching give the local camera a remote user's delay.
+            if (appState.obsMode) {
+                const plainLabel = normalizeUserId(String(label || '').replace(/\[(rt|realtime|real-time)\]/gi, ''));
+                if (isLocalObsUser(plainLabel)) {
+                    vdoState.lastResolveSource = 'local-label';
+                    return plainLabel;
+                }
             }
 
             let matchedUser = '';
@@ -1036,6 +1077,7 @@
             // A disconnect can precede native user discovery. Do not replay
             // the old roster entry once that user becomes resolvable.
             delete vdoState.announcedStreams[key];
+            delete vdoState.peerDownSinceByStreamId[key];
             const known = vdoState.knownStreams[key];
             if (known && !known.missingSince) known.missingSince = Date.now();
             return removeCameraTargetByStreamId(key);
@@ -1527,7 +1569,7 @@
         }
 
         function getDesiredBufferMs(userKey) {
-            if (isRealtimePeerMode(userKey)) {
+            if (isRealtimePeerMode(userKey) || isLocalObsUser(userKey)) {
                 return minimumBufferMs;
             }
             const baseBuffer = ninjamSync.remoteBuffers[userKey];
@@ -1940,6 +1982,97 @@
             });
         }
 
+        // VDO keeps a dropped peer in its stream list for up to 30 seconds.
+        // Read the connection state so the scene can close the gap sooner.
+        function requestObsPeerStates() {
+            if (!vdoState.iframeLoaded) {
+                return;
+            }
+            postEvalToVdo('(' + reportObsPeerStates.toString() + ')(' + obsPeerSilentMs + ');');
+        }
+
+        // Runs inside the VDO frame, so it must not use anything from this page.
+        function reportObsPeerStates(silentMs) {
+            if (typeof session !== 'object' || !session.rpcs) {
+                return;
+            }
+            const states = {};
+            const checks = [];
+            Object.keys(session.rpcs).forEach(function (key) {
+                const peer = session.rpcs[key];
+                if (!peer || !peer.streamID || peer.realUUID) {
+                    return;
+                }
+                const streamId = peer.streamID;
+                const state = String(peer.connectionState || '');
+                if (states[streamId] !== 'connected') {
+                    states[streamId] = state;
+                }
+                if (state !== 'connected' || typeof peer.getStats !== 'function') {
+                    return;
+                }
+                checks.push(peer.getStats().then(function (stats) {
+                    let received = 0;
+                    stats.forEach(function (item) {
+                        if (item.type === 'candidate-pair') {
+                            received += (item.bytesReceived || 0) + (item.responsesReceived || 0) + (item.requestsReceived || 0);
+                        }
+                    });
+                    const now = performance.now();
+                    const last = peer.ninjamReceived;
+                    if (!last || last.received !== received) {
+                        peer.ninjamReceived = { received: received, at: now };
+                        return { streamId: streamId, silent: false };
+                    }
+                    return { streamId: streamId, silent: now - last.at >= silentMs };
+                }).catch(function () { return { streamId: streamId, silent: false }; }));
+            });
+            Promise.all(checks).then(function (results) {
+                const heard = {};
+                results.forEach(function (result) { heard[result.streamId] = heard[result.streamId] || !result.silent; });
+                Object.keys(heard).forEach(function (streamId) {
+                    if (!heard[streamId]) states[streamId] = 'silent';
+                });
+                parent.postMessage({ ninjamPeerStates: states }, '*');
+            });
+        }
+
+        function handleObsPeerStates(states) {
+            const now = Date.now();
+            let changed = false;
+            let rosterNeeded = false;
+            Object.keys(vdoState.knownStreams).forEach(function (streamId) {
+                if (!Object.prototype.hasOwnProperty.call(states, streamId)) {
+                    changed = unregisterPeerTarget(streamId) || changed;
+                }
+            });
+            Object.keys(states).forEach(function (streamId) {
+                const state = states[streamId];
+                if (state === 'connected') {
+                    delete vdoState.peerDownSinceByStreamId[streamId];
+                    const known = vdoState.knownStreams[streamId];
+                    rosterNeeded = rosterNeeded || !known || !!known.missingSince;
+                } else if (state === 'silent' || state === 'failed' || state === 'closed') {
+                    vdoState.peerDownSinceByStreamId[streamId] = 1;
+                } else if (state === 'disconnected' && !vdoState.peerDownSinceByStreamId[streamId]) {
+                    vdoState.peerDownSinceByStreamId[streamId] = now;
+                }
+            });
+            if (rosterNeeded) {
+                postToVdo({ getStreamIDs: true });
+            }
+            if (changed) {
+                applyPeerBuffers();
+            } else {
+                renderObsGrid();
+            }
+        }
+
+        function isObsStreamDown(streamId) {
+            const since = vdoState.peerDownSinceByStreamId[streamId];
+            return !!since && Date.now() - since >= obsPeerDownGraceMs;
+        }
+
         function applyPeerBuffers() {
             // A camera roster can arrive before its first native interval snapshot.
             Object.keys(vdoState.announcedStreams).forEach(function (streamId) {
@@ -1990,6 +2123,10 @@
             params.set('noaudio', '1');
             params.set('buffer2', '0');
             params.set('buffer', String(getCameraTargetDesiredBufferMs(userKey, target)));
+            // As in the main room frame, NINJAM owns the delay; VDO must not add its own.
+            params.set('chunkbufferadaptive', '0');
+            params.set('chunkbufferfloor', '0');
+            params.set('chunkbufferceil', '180000');
             params.set('autostart', '1');
             params.set('playsinline', '1');
             params.set('cleanoutput', '1');
@@ -2003,10 +2140,17 @@
             }
 
             const cameraEntries = [];
+            const seenStreams = {};
             const trackedUsers = getTrackedUserKeys();
             for (let u = 0; u < trackedUsers.length; u++) {
                 const userKey = trackedUsers[u];
-                const targets = getUserCameraTargets(userKey).filter(function (target) { return !!target.streamId; });
+                const targets = getUserCameraTargets(userKey).filter(function (target) {
+                    if (!target.streamId || seenStreams[target.streamId]) {
+                        return false;
+                    }
+                    seenStreams[target.streamId] = true;
+                    return true;
+                });
                 for (let t = 0; t < targets.length; t++) {
                     cameraEntries.push({ userKey: userKey, target: targets[t], tileKey: obsTileKeyForTarget(userKey, targets[t]) });
                 }
@@ -2048,10 +2192,11 @@
                     tile.bufferMs = desiredBufferMs;
                     postToObsViewerFrame(tileKey, { setBufferDelay: desiredBufferMs });
                 }
+                // Moving an iframe in the DOM reloads it, so order tiles with CSS only.
+                tile.element.style.order = String(i);
+                tile.element.classList.toggle('offline', isObsStreamDown(streamId));
                 if (tile.element.parentNode !== obsGrid) {
                     obsGrid.appendChild(tile.element);
-                } else if (obsGrid.children[i] !== tile.element) {
-                    obsGrid.insertBefore(tile.element, obsGrid.children[i] || null);
                 }
             }
 
@@ -2355,6 +2500,9 @@
             }
             appState.intervalMessages += 1;
             if (data.type === 'intervalInfo') {
+                if (typeof data.localUserKey === 'string' && data.localUserKey) {
+                    vdoState.localUserKey = data.localUserKey;
+                }
                 ninjamSync.setIntervalInfo(
                     data.interval,
                     data.pos,
@@ -2765,8 +2913,19 @@
             if (handleVdoPeerSyncData(data)) {
                 return;
             }
+            if (appState.obsMode && data.ninjamPeerStates && typeof data.ninjamPeerStates === 'object') {
+                handleObsPeerStates(data.ninjamPeerStates);
+                return;
+            }
 
             let changed = false;
+            if (appState.obsMode) {
+                if (data.action === 'view-connection' && data.value === false && data.streamID) {
+                    changed = unregisterPeerTarget(data.streamID);
+                } else if (data.action === 'view-connection' || data.action === 'remote-label-changed') {
+                    postToVdo({ getStreamIDs: true });
+                }
+            }
             changed = handleVdoChunkEvent(data) || changed;
             changed = updateVdoChunkStats(data) || changed;
 
@@ -2875,6 +3034,10 @@
                     clearInterval(vdoState.rosterTimerId);
                 }
                 vdoState.rosterTimerId = setInterval(requestVdoRoster, 2500);
+                if (appState.obsMode) {
+                    clearInterval(vdoState.peerStateTimerId);
+                    vdoState.peerStateTimerId = setInterval(requestObsPeerStates, obsPeerStatePollMs);
+                }
             });
             vdoFrame.src = buildIframeUrl();
         }

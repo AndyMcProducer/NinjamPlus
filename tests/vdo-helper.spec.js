@@ -143,6 +143,103 @@ for (const obsParams of [{ obs: "1" }, { view: "obs" }]) {
 	});
 }
 
+async function openObsScene(page, { users, buffer = "4000" }) {
+	const state = { users, revision: 1 };
+	await page.route("**/intervals", route => route.fulfill({ contentType: "application/json", body: JSON.stringify([
+		{ type: "intervalInfo", interval: 3, pos: 0, bpm: 120, bpi: 16, length: 1000, localUserKey: "mm-local" },
+		...state.users.map(userId => ({ type: "videoTimecode", userId, interval: 3, timecode: 0,
+			receiverBufferMs: 800, receiverBufferFinal: true })),
+		{ type: "activeRoster", revision: String(state.revision), users: state.users }
+	]) }));
+	// The saved link still carries an old local name.
+	await page.goto("/app?" + new URLSearchParams({ ...baseParams, obs: "1", buffer, vdoSyncUserKey: "old-name" }));
+	const frame = await vdoFrame(page);
+	await expect.poll(() => page.evaluate(() => vdoState.localUserKey)).toBe("mm-local");
+	const announce = streams => frame.evaluate(s => parent.postMessage({ streamIDs: s }, "*"), streams);
+	const states = s => frame.evaluate(v => parent.postMessage({ ninjamPeerStates: v }, "*"), s);
+	return { state, frame, announce, states };
+}
+
+// Marks each camera page; a reload would lose the mark.
+async function markTiles(page) {
+	await expect.poll(async () => {
+		const tiles = page.frames().filter(f => f.url().includes("view=cam_"));
+		return (await Promise.all(tiles.map(f => f.evaluate(() => !!window.received)))).filter(Boolean).length;
+	}).toBe(3);
+	for (const f of page.frames().filter(f => f.url().includes("view=cam_"))) await f.evaluate(() => { window.mark = true; });
+}
+const markedTiles = async page => (await Promise.all(page.frames().filter(f => f.url().includes("view=cam_"))
+	.map(async f => (await f.evaluate(() => window.mark === true)) ? new URL(f.url()).searchParams.get("view") : null))).filter(Boolean).sort();
+const visibleTiles = page => page.locator("#obsGrid .obs-tile:not(.offline)");
+
+test("OBS scene closes the gap at once without reloading the other cameras", async ({ page }) => {
+	const { frame, announce } = await openObsScene(page, { users: ["aa-left", "zz-right"] });
+	await announce({ cam_a: "aa-left", cam_m: "mm-local", cam_z: "zz-right" });
+	await markTiles(page);
+	await frame.evaluate(() => parent.postMessage({ action: "view-connection", value: false, streamID: "cam_m", UUID: "u" }, "*"));
+	await expect(visibleTiles(page)).toHaveCount(2, { timeout: 400 });
+	expect(await markedTiles(page)).toEqual(["cam_a", "cam_z"]);
+	const boxes = await Promise.all([0, 1].map(i => visibleTiles(page).nth(i).boundingBox()));
+	expect(Math.round(boxes[0].width + boxes[1].width)).toBe(page.viewportSize().width);
+	// A camera that joins in the middle must not reload its neighbours either.
+	await announce({ cam_a: "aa-left", cam_m: "mm-local", cam_z: "zz-right" });
+	await expect(visibleTiles(page)).toHaveCount(3);
+	expect(await markedTiles(page)).toEqual(["cam_a", "cam_z"]);
+	const x = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".obs-tile")].map(t =>
+		[new URL(t.firstChild.src).searchParams.get("view"), t.getBoundingClientRect().x])));
+	expect(x.cam_a).toBeLessThan(x.cam_m);
+	expect(x.cam_m).toBeLessThan(x.cam_z);
+});
+
+test("OBS scene hides a dropped camera and restores it without a reload", async ({ page }) => {
+	const { frame, announce, states } = await openObsScene(page, { users: ["aa-left", "zz-right"] });
+	await announce({ cam_a: "aa-left", cam_m: "mm-local", cam_z: "zz-right" });
+	await markTiles(page);
+	await states({ cam_a: "connected", cam_m: "connected", cam_z: "disconnected" });
+	await expect(visibleTiles(page)).toHaveCount(3);
+	await expect.poll(async () => {
+		await states({ cam_a: "connected", cam_m: "connected", cam_z: "disconnected" });
+		return visibleTiles(page).count();
+	}).toBe(2);
+	await states({ cam_a: "connected", cam_m: "connected", cam_z: "connected" });
+	await expect(visibleTiles(page)).toHaveCount(3);
+	expect(await markedTiles(page)).toEqual(["cam_a", "cam_m", "cam_z"]);
+	await states({ cam_a: "connected", cam_z: "connected" });
+	await expect(visibleTiles(page)).toHaveCount(2);
+	// Run the injected query against fake peers: one silent, one still answering.
+	const sent = await frame.evaluate(() => received.find(m => m.function === "eval" && m.value.includes("ninjamPeerStates")).value);
+	await frame.evaluate(code => {
+		let answers = 0;
+		const peer = (streamID, connectionState, count) => ({ streamID, connectionState,
+			getStats: async () => new Map([["p", { type: "candidate-pair", bytesReceived: 9, responsesReceived: count() }]]) });
+		window.session = { rpcs: { a: peer("cam_a", "connected", () => ++answers), m: peer("cam_m", "failed", () => 0),
+			z: peer("cam_z", "connected", () => 7) } };
+		(0, eval)(code);
+	}, sent);
+	await page.waitForTimeout(3200);
+	await expect.poll(async () => {
+		await frame.evaluate(code => { (0, eval)(code); }, sent);
+		return page.locator("#obsGrid .obs-tile.offline").count();
+	}).toBe(1);
+	await expect(visibleTiles(page)).toHaveCount(1);
+});
+
+test("OBS scene plays the local camera without NINJAM delay and keeps it through roster changes", async ({ page }) => {
+	const { state, announce } = await openObsScene(page, { users: ["aa-left", "zz-right"] });
+	await announce({ cam_a: "aa-left", cam_m: "mm-local", cam_z: "zz-right" });
+	await markTiles(page);
+	const tileParams = view => new URL(page.frames().find(f => f.url().includes("view=" + view)).url()).searchParams;
+	expect(tileParams("cam_m").get("buffer")).toBe("0");
+	expect(tileParams("cam_a").get("buffer")).toBe("800");
+	expect(tileParams("cam_m").get("chunkbufferadaptive")).toBe("0");
+	state.users = ["aa-left"];
+	state.revision = 2;
+	await expect.poll(() => page.evaluate(() => vdoState.lastRosterRevision)).toBe("2");
+	await page.waitForTimeout(700);
+	expect(await markedTiles(page)).toEqual(["cam_a", "cam_m", "cam_z"]);
+	expect(await page.evaluate(() => getDesiredBufferMs("mm-local"))).toBe(0);
+});
+
 test("copied OBS links opt in while guest links retain their original startup", async ({ page }) => {
 	await page.goto(helperUrl());
 	const guestFrame = await vdoFrame(page);

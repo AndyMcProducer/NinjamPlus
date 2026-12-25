@@ -11254,6 +11254,8 @@ void NinjamVst3AudioProcessor::writeIntervalHelperJson(int pos, int length)
         infoObj->setProperty("syncTag", syncTag);
         infoObj->setProperty("bufferMode", "remote");
         infoObj->setProperty("voiceChatMode", false);
+        // Lets saved OBS links recognise the local camera after a name change.
+        infoObj->setProperty("localUserKey", canonicalDelayUserKey(currentUser));
         entries.add(juce::var(infoObj.get()));
     }
 
