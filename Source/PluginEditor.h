@@ -15,6 +15,41 @@ class GifPickerPanel;
 class ThemeScreenshotPreview;  // hover preview window (defined in PluginEditor.cpp)
 class ThemeInstallWindow;      // theme installer window (defined in PluginEditor.cpp)
 
+// Draws an image stretched over an area, keeping a copy at the size it is shown.
+// Skin photos are up to 25 megapixels, and rescaling one behind every small
+// repaint (meters, interval bar) was a large part of the editor's CPU use.
+// The copy uses the renderer's own image type: Direct2D uploads any other type again
+// on every draw, which costs more than the copy saves.
+class ScaledImageCache
+{
+public:
+    void draw(juce::Graphics& g, const juce::Image& source, int width, int height)
+    {
+        const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        const int w = juce::roundToInt((float)width * scale);
+        const int h = juce::roundToInt((float)height * scale);
+        if (w <= 0 || h <= 0)
+            return;
+
+        if (!scaled.isValid() || scaled.getWidth() != w || scaled.getHeight() != h)
+        {
+            scaled = juce::Image(source.hasAlphaChannel() ? juce::Image::ARGB : juce::Image::RGB,
+                                 w, h, true, *g.getInternalContext().getPreferredImageTypeForTemporaryImages());
+            juce::Graphics sg(scaled);
+            sg.drawImageWithin(source, 0, 0, w, h, juce::RectanglePlacement::fillDestination);
+        }
+
+        g.setOpacity(1.0f);
+        g.drawImageTransformed(scaled, juce::AffineTransform::scale((float)width / (float)w,
+                                                                    (float)height / (float)h));
+    }
+
+    void clear() { scaled = juce::Image(); }
+
+private:
+    juce::Image scaled;
+};
+
 class EditorBackgroundComponent : public juce::Component
 {
 public:
@@ -24,9 +59,12 @@ public:
         setInterceptsMouseClicks(false, false);
     }
 
-    void setBackgroundImage(juce::Image newImage)
+    // Video frames are drawn directly: each one is shown once, so a copy would be wasted.
+    void setBackgroundImage(juce::Image newImage, bool isVideoFrame = false)
     {
         image = std::move(newImage);
+        imageIsVideoFrame = isVideoFrame;
+        scaledImage.clear();
         repaint();
     }
 
@@ -39,14 +77,18 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        if (image.isValid())
+        if (!image.isValid())
+            g.fillAll(fallbackColour);
+        else if (imageIsVideoFrame)
             g.drawImageWithin(image, 0, 0, getWidth(), getHeight(), juce::RectanglePlacement::fillDestination);
         else
-            g.fillAll(fallbackColour);
+            scaledImage.draw(g, image, getWidth(), getHeight());
     }
 
 private:
     juce::Image image;
+    ScaledImageCache scaledImage;
+    bool imageIsVideoFrame = false;
     juce::Colour fallbackColour { juce::Colour(0xff222222) };
 };
 
@@ -54,6 +96,30 @@ class IntervalDisplayComponent : public juce::Component
 {
 public:
     IntervalDisplayComponent(NinjamVst3AudioProcessor& p) : processor(p) {}
+
+    // Called on every editor tick. Only the current beat's block animates, so the
+    // whole bar is redrawn only when the beat, BPI or chord row changes.
+    void refresh()
+    {
+        const int bpi = processor.getBPI() > 0 ? processor.getBPI() : 4;
+        const float progress = juce::jlimit(0.0f, 1.0f, processor.getIntervalProgress());
+        const int beat = (int)(progress * (float)bpi);
+        auto chords = processor.getMasterChordTimeline();
+
+        if (bpi != shownBpi || beat != shownBeat || chords != shownChords)
+        {
+            shownBpi = bpi;
+            shownBeat = beat;
+            shownChords = std::move(chords);
+            repaint();
+        }
+        else if (beat < bpi)
+        {
+            const float blockWidth = (float)getWidth() / (float)bpi;
+            repaint(juce::Rectangle<float>((float)beat * blockWidth, 21.0f, blockWidth, (float)getHeight() - 21.0f)
+                        .getSmallestIntegerContainer());
+        }
+    }
 
     void paint(juce::Graphics& g) override
     {
@@ -83,6 +149,8 @@ public:
                                                chordArea.getY(),
                                                chordBlockWidth,
                                                chordArea.getHeight()).reduced(2.0f, 1.0f);
+            if (!g.clipRegionIntersects(cell.expanded(1.0f).getSmallestIntegerContainer()))
+                continue;
             const juce::String chord = i < (int)chordTimeline.size() ? chordTimeline[(size_t)i] : juce::String();
             const bool hasChord = chord.isNotEmpty() && chord != "--" && chord != "Off";
             const bool isActiveChord = i == currentBeat && currentBeat < bpi;
@@ -111,6 +179,8 @@ public:
                                                     bounds.getY(),
                                                     blockWidth,
                                                     blockHeight).reduced(2.0f);
+            if (!g.clipRegionIntersects(blockArea.expanded(2.0f).getSmallestIntegerContainer()))
+                continue;
             const bool isPast = i < currentBeat;
             const bool isActive = i == currentBeat && currentBeat < bpi;
             const bool isBarStart = (i % 4) == 0;
@@ -170,6 +240,9 @@ public:
 
 private:
     NinjamVst3AudioProcessor& processor;
+    int shownBpi = 0;
+    int shownBeat = -1;
+    std::vector<juce::String> shownChords;
 };
 
 class OutlinedLabelLookAndFeel : public juce::LookAndFeel_V4
@@ -822,6 +895,8 @@ private:
     bool showOutputSelector = true;
     int cachedTotalOutputs = -1;
     
+    juce::Rectangle<int> getMeterBounds() const;
+    juce::Rectangle<int> getChannelMeterBounds(int channel) const;
     float currentPeakL = 0.0f;
     float currentPeakR = 0.0f;
     double clipStartMs = 0.0;
@@ -1223,21 +1298,34 @@ public:
     }
 };
 
+// Ready-drawn meter bars, one per size and number of lit segments, shared by all
+// meters. The editor holds a reference so the pictures live as long as it does.
+struct MeterBarCache
+{
+    std::map<std::tuple<int, int, int, int, bool>, juce::Image> images; // width, height, scale, lit, vertical
+};
+
 class MasterPeakMeter : public juce::Component
 {
 public:
-    void setPeak(float newPeak)
-    {
-        peakL = juce::jlimit(0.0f, 2.0f, newPeak);
-        peakR = peakL;
-        repaint();
-    }
+    void setPeak(float newPeak) { setPeak(newPeak, newPeak); }
 
     void setPeak(float newPeakL, float newPeakR)
     {
-        peakL = juce::jlimit(0.0f, 2.0f, newPeakL);
-        peakR = juce::jlimit(0.0f, 2.0f, newPeakR);
-        repaint();
+        newPeakL = juce::jlimit(0.0f, 2.0f, newPeakL);
+        newPeakR = juce::jlimit(0.0f, 2.0f, newPeakR);
+        const bool changed = looksDifferent(peakL, newPeakL) || looksDifferent(peakR, newPeakR);
+        peakL = newPeakL;
+        peakR = newPeakR;
+        if (changed)
+            repaint();
+    }
+
+    // True when a meter has to be redrawn: a segment changes, or it is over 0 dB,
+    // where the glow flickers.
+    static bool looksDifferent(float oldPeak, float newPeak)
+    {
+        return newPeak > 1.0f || oldPeak > 1.0f || countLitSegments(oldPeak) != countLitSegments(newPeak);
     }
 
     void paint(juce::Graphics& g) override
@@ -1412,7 +1500,72 @@ public:
     }
 
 private:
+    static bool isSegmentLit(int segment, float fillProportion)
+    {
+        const float threshold = segment >= numSegments - 2 ? (float)segment / (float)numSegments
+                                                           : ((float)segment + 0.5f) / (float)numSegments;
+        return threshold <= fillProportion;
+    }
+
+    static int countLitSegments(float peak)
+    {
+        const float fillProportion = dbToMeterProportion(peakToDb(peak));
+        int lit = 0;
+        for (int i = 0; i < numSegments; ++i)
+            lit += isSegmentLit(i, fillProportion) ? 1 : 0;
+        return lit;
+    }
+
     static void drawBar(juce::Graphics& g, juce::Rectangle<int> barBounds, float peak)
+    {
+        if (!drawCachedBar(g, barBounds, peak, true))
+            paintBar(g, barBounds, peak);
+    }
+
+    static void drawHorizontalBar(juce::Graphics& g, juce::Rectangle<int> barBounds, float peak)
+    {
+        if (!drawCachedBar(g, barBounds, peak, false))
+            paintHorizontalBar(g, barBounds, peak);
+    }
+
+    static bool drawCachedBar(juce::Graphics& g, juce::Rectangle<int> barBounds, float peak, bool vertical)
+    {
+        // Above 0 dB the glow is animated. At fractional display scales a copy could
+        // land between pixels and blur, so those are always drawn afresh.
+        const float exactScale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        const int scale = juce::roundToInt(exactScale);
+        if (barBounds.isEmpty() || peak > 1.0f || scale < 1 || std::abs(exactScale - (float)scale) > 0.001f)
+            return false;
+
+        constexpr int margin = 2; // room for the glow around lit segments
+        juce::SharedResourcePointer<MeterBarCache> cache;
+        auto& images = cache->images;
+        if (images.size() > 512) // sizes left over from resizing the window
+            images.clear();
+
+        auto& image = images[{ barBounds.getWidth(), barBounds.getHeight(), scale, countLitSegments(peak), vertical }];
+        if (!image.isValid())
+        {
+            image = juce::Image(juce::Image::ARGB,
+                                (barBounds.getWidth() + margin * 2) * scale,
+                                (barBounds.getHeight() + margin * 2) * scale, true,
+                                *g.getInternalContext().getPreferredImageTypeForTemporaryImages());
+            juce::Graphics ig(image);
+            ig.addTransform(juce::AffineTransform::scale((float)scale));
+            const auto local = barBounds.withPosition(margin, margin);
+            if (vertical)
+                paintBar(ig, local, peak);
+            else
+                paintHorizontalBar(ig, local, peak);
+        }
+
+        g.setOpacity(1.0f);
+        g.drawImageTransformed(image, juce::AffineTransform::scale(1.0f / (float)scale)
+                                          .translated((float)(barBounds.getX() - margin), (float)(barBounds.getY() - margin)));
+        return true;
+    }
+
+    static void paintBar(juce::Graphics& g, juce::Rectangle<int> barBounds, float peak)
     {
         if (barBounds.isEmpty())
             return;
@@ -1460,8 +1613,7 @@ private:
             const bool redSegment = i >= numSegments - 2;
             const juce::Colour base = redSegment ? juce::Colour(0xffff1f1f)
                                                  : colourForDb(meterProportionToDb(segmentProportion));
-            const float litThreshold = redSegment ? ((float)i / (float)numSegments) : segmentProportion;
-            const bool lit = litThreshold <= fillProportion;
+            const bool lit = isSegmentLit(i, fillProportion);
 
             if (lit && h > 2)
             {
@@ -1491,7 +1643,7 @@ private:
         }
     }
 
-    static void drawHorizontalBar(juce::Graphics& g, juce::Rectangle<int> barBounds, float peak)
+    static void paintHorizontalBar(juce::Graphics& g, juce::Rectangle<int> barBounds, float peak)
     {
         if (barBounds.isEmpty())
             return;
@@ -1536,8 +1688,7 @@ private:
             const bool redSegment = i >= numSegments - 2;
             const juce::Colour base = redSegment ? juce::Colour(0xffff1f1f)
                                                  : colourForDb(meterProportionToDb(segmentProportion));
-            const float litThreshold = redSegment ? ((float)i / (float)numSegments) : segmentProportion;
-            const bool lit = litThreshold <= fillProportion;
+            const bool lit = isSegmentLit(i, fillProportion);
 
             if (lit && w > 2)
             {
@@ -1622,7 +1773,7 @@ public:
     std::vector<UserChannelStrip*> getStripPointers() const;
 
     void setAbletonHostedMode(bool hosted, int currentPreset, std::function<void(int)> onPresetChanged);
-    void setBackgroundImage(juce::Image img);
+    void setBackgroundImage(juce::Image img, bool isVideoFrame = false);
     void setPoppedOut(bool poppedOut);
     bool isPoppedOut() const { return poppedOut; }
 
@@ -1633,6 +1784,8 @@ private:
     std::vector<std::unique_ptr<UserChannelStrip>> strips;
     bool isHorizontal = false;
     juce::Image backgroundImage;
+    ScaledImageCache scaledBackground;
+    bool backgroundIsVideoFrame = false;
     bool poppedOut = false;
 
     // Ableton popout size preset buttons (+/-)
@@ -2883,6 +3036,7 @@ public:
 
 private:
     NinjamVst3AudioProcessor& audioProcessor;
+    juce::SharedResourcePointer<MeterBarCache> meterBarCache; // keeps the meter pictures alive
     IntervalDisplayComponent intervalDisplay;
     juce::TooltipWindow tooltipWindow{ this, 600 };
     

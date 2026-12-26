@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <thread>
 static juce::String normaliseColourPresetName(const juce::String& name);
 static juce::Colour colourFromPresetName(const juce::String& preset, const juce::Colour& fallback);
@@ -8528,31 +8529,36 @@ namespace themeScreenshotHelpers
     // Maps lower-cased file names to files under Pictures\Screenshots so a hover
     // can find a screenshot by theme name. Rescanned every so often, so shots
     // dropped in while the app is running are picked up too.
-    static const std::map<juce::String, juce::File>& screenshotIndex()
+    // Runs on the preview loader threads (one per open editor), hence the lock.
+    static juce::File findInScreenshotIndex(const juce::String& themeName)
     {
+        static std::mutex indexMutex;
+        const std::lock_guard<std::mutex> lock(indexMutex);
         static std::map<juce::String, juce::File> index;
         static juce::uint32 lastScanMs = 0;
 
         const auto now = juce::Time::getMillisecondCounter();
 
-        if (lastScanMs != 0 && now - lastScanMs < 10000)
-            return index;
-
-        index.clear();
-
-        const auto screenshotsDir = juce::File::getSpecialLocation(juce::File::userPicturesDirectory)
-                                        .getChildFile("Screenshots");
-
-        if (screenshotsDir.isDirectory())
+        if (lastScanMs == 0 || now - lastScanMs >= 10000)
         {
-            const auto files = screenshotsDir.findChildFiles(juce::File::findFiles, true, "*.png;*.jpg;*.jpeg");
+            index.clear();
 
-            for (const auto& file : files)
-                index.emplace(file.getFileNameWithoutExtension().toLowerCase(), file);
+            const auto screenshotsDir = juce::File::getSpecialLocation(juce::File::userPicturesDirectory)
+                                            .getChildFile("Screenshots");
+
+            if (screenshotsDir.isDirectory())
+            {
+                const auto files = screenshotsDir.findChildFiles(juce::File::findFiles, true, "*.png;*.jpg;*.jpeg");
+
+                for (const auto& file : files)
+                    index.emplace(file.getFileNameWithoutExtension().toLowerCase(), file);
+            }
+
+            lastScanMs = now;
         }
 
-        lastScanMs = now;
-        return index;
+        const auto found = index.find(themeName.toLowerCase());
+        return found != index.end() ? found->second : juce::File();
     }
 
     static juce::File findScreenshot(const juce::String& themeName, const juce::File& themeFolder)
@@ -8580,11 +8586,8 @@ namespace themeScreenshotHelpers
         if (stored.existsAsFile())
             return stored;
 
-        const auto& index = screenshotIndex();
-        const auto found = index.find(themeName.toLowerCase());
-
-        if (found != index.end())
-            return found->second;
+        if (const auto indexed = findInScreenshotIndex(themeName); indexed.existsAsFile())
+            return indexed;
 
         // Last resort: the skin's own background image.
         if (themeFolder.isDirectory())
@@ -8593,43 +8596,78 @@ namespace themeScreenshotHelpers
         return {};
     }
 
-    // Decodes a screenshot downscaled to a size no preview ever needs more
-    // than, keeping the most recent few so re-hovering a theme is instant.
-    static juce::Image loadImage(const juce::File& file)
+    // Identifies one version of an image file: a different file, or the same
+    // file saved again, gets a different key.
+    static juce::String sourceKey(const juce::File& file)
     {
-        struct Cached
+        return juce::String::toHexString(file.getFullPathName().hashCode64()) + "_"
+             + juce::String::toHexString((file.getFullPathName()
+                                          + "|" + juce::String(file.getSize())
+                                          + "|" + juce::String(file.getLastModificationTime().toMilliseconds())).hashCode64());
+    }
+
+    // Decodes a screenshot downscaled to the most a preview ever needs. Skin
+    // backgrounds can be many megabytes, so the small version is kept on disk
+    // and later runs read that instead. Slow: never call on the message thread.
+    static juce::Image loadImage(const juce::File& file, const juce::String& key)
+    {
+        // Software images throughout, so no native graphics device is touched
+        // from the loader thread.
+        const auto decode = [](const juce::File& source)
         {
-            juce::String path;
-            juce::Image image;
+            auto decoded = juce::ImageFileFormat::loadFrom(source);
+            return decoded.isValid() ? juce::SoftwareImageType().convert(decoded) : decoded;
         };
 
-        static std::vector<Cached> cache;
-        static constexpr size_t maxCached = 6;
+        const auto cacheDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                                  .getChildFile("NINJAMplus")
+                                  .getChildFile("skin-previews");
+        const auto cached = cacheDir.getChildFile(key + ".jpg");
 
-        const auto path = file.getFullPathName();
+        if (cached.existsAsFile())
+            if (auto image = decode(cached); image.isValid())
+                return image;
 
-        for (const auto& entry : cache)
-            if (entry.path == path)
-                return entry.image;
-
-        auto image = juce::ImageFileFormat::loadFrom(file);
+        auto image = decode(file);
 
         if (!image.isValid())
             return {};
 
-        constexpr int maxCachedWidth = 1400;
+        // The popup is at most 560 x 400, doubled for high-DPI screens.
+        const auto scale = juce::jmin(1120.0f / (float) image.getWidth(),
+                                      800.0f / (float) image.getHeight(),
+                                      1.0f);
 
-        if (image.getWidth() > maxCachedWidth)
-            image = image.rescaled(maxCachedWidth,
-                                   juce::jmax(1, juce::roundToInt((float) image.getHeight()
-                                                                   * (float) maxCachedWidth
-                                                                   / (float) image.getWidth())),
+        if (scale < 1.0f)
+            image = image.rescaled(juce::jmax(1, juce::roundToInt((float) image.getWidth()  * scale)),
+                                   juce::jmax(1, juce::roundToInt((float) image.getHeight() * scale)),
                                    juce::Graphics::mediumResamplingQuality);
 
-        if (cache.size() >= maxCached)
-            cache.erase(cache.begin());
+        if (cacheDir.createDirectory().wasOk())
+        {
+            // Drop previews made from older versions of this file.
+            for (const auto& old : cacheDir.findChildFiles(juce::File::findFiles, false,
+                                                           key.upToFirstOccurrenceOf("_", true, false) + "*.jpg"))
+                old.deleteFile();
 
-        cache.push_back({ path, image });
+            // Written beside the target and moved into place, so another
+            // instance never reads half a file.
+            juce::TemporaryFile temp(cached);
+            bool written = false;
+
+            if (auto stream = temp.getFile().createOutputStream())
+            {
+                juce::JPEGImageFormat jpeg;
+                jpeg.setQuality(0.85f);
+                written = jpeg.writeImageToStream(image.convertedToFormat(juce::Image::RGB), *stream);
+                stream->flush();
+                written = written && stream->getStatus().wasOk();
+            }
+
+            if (written)
+                temp.overwriteTargetFileWithTemporary();
+        }
+
         return image;
     }
 
@@ -8656,12 +8694,91 @@ public:
         addToDesktop(juce::ComponentPeer::windowIsTemporary | juce::ComponentPeer::windowIgnoresMouseClicks);
     }
 
-    void showScreenshot(const juce::String& name, const juce::Image& screenshot,
-                        const juce::Rectangle<int>& anchor)
+    ~ThemeScreenshotPreview() override
+    {
+        // Finding and decoding can't be interrupted, so wait for the job in hand.
+        loader.removeAllJobs(true, -1);
+    }
+
+    // Opens straight away; the image is found and decoded on the loader thread
+    // and dropped in when it is ready.
+    void showTheme(const juce::String& name, const juce::File& themeFolder,
+                   const juce::Rectangle<int>& anchorArea)
     {
         themeName = name;
-        image = screenshot;
+        anchor = anchorArea;
 
+        const auto cacheKey = name + "|" + themeFolder.getFullPathName();
+        juce::String shownKey;
+        image = {};
+        loading = true;
+
+        for (const auto& entry : recent)
+            if (entry.theme == cacheKey)
+            {
+                image = entry.image;
+                shownKey = entry.source;
+                loading = false;
+                break;
+            }
+
+        layoutAndShow();
+
+        // Themes only brushed past on the way down the list are not worth
+        // loading. A remembered theme is still checked, in case its image changed.
+        loader.removeAllJobs(false, 0);
+        loader.addJob([safe = juce::Component::SafePointer<ThemeScreenshotPreview>(this),
+                       name, themeFolder, cacheKey, shownKey]
+        {
+            const auto file = themeScreenshotHelpers::findScreenshot(name, themeFolder);
+            const auto key = file.existsAsFile() ? themeScreenshotHelpers::sourceKey(file) : juce::String();
+
+            if (key.isNotEmpty() && key == shownKey)
+                return;
+
+            const auto loaded = key.isNotEmpty() ? themeScreenshotHelpers::loadImage(file, key) : juce::Image();
+
+            juce::MessageManager::callAsync([safe, name, cacheKey, key, loaded]
+            {
+                if (safe != nullptr)
+                    safe->imageLoaded(name, { cacheKey, key, loaded });
+            });
+        });
+    }
+
+private:
+    struct Recent
+    {
+        juce::String theme, source;
+        juce::Image image;
+    };
+
+    void imageLoaded(const juce::String& name, const Recent& result)
+    {
+        recent.erase(std::remove_if(recent.begin(), recent.end(),
+                                    [&](const Recent& entry) { return entry.theme == result.theme; }),
+                     recent.end());
+
+        if (result.image.isValid())
+        {
+            constexpr size_t maxRecent = 12;
+
+            if (recent.size() >= maxRecent)
+                recent.erase(recent.begin());
+
+            recent.push_back(result);
+        }
+
+        if (!isVisible() || themeName != name)
+            return;
+
+        image = result.image;
+        loading = false;
+        layoutAndShow();
+    }
+
+    void layoutAndShow()
+    {
         int imageWidth  = 320;
         int imageHeight = 140;
 
@@ -8679,11 +8796,12 @@ public:
 
         setSize(juce::jmax(imageWidth, 240) + border * 2,
                 imageHeight + titleHeight + border * 2);
-        positionNextTo(anchor);
+        positionNextToAnchor();
         setVisible(true);
         repaint();
     }
 
+public:
     void hidePreview()
     {
         setVisible(false);
@@ -8712,7 +8830,7 @@ public:
         {
             g.setColour(juce::Colours::white.withAlpha(0.75f));
             g.setFont(13.0f);
-            g.drawText("No screenshot for this theme yet", imageArea,
+            g.drawText(loading ? "Loading..." : "No screenshot for this theme yet", imageArea,
                        juce::Justification::centred, false);
         }
 
@@ -8721,7 +8839,7 @@ public:
     }
 
 private:
-    void positionNextTo(const juce::Rectangle<int>& anchor)
+    void positionNextToAnchor()
     {
         int x = anchor.getX() - getWidth() - 12;
         int y = anchor.getY();
@@ -8744,6 +8862,10 @@ private:
 
     juce::String themeName;
     juce::Image image;
+    juce::Rectangle<int> anchor;
+    bool loading = false;
+    std::vector<Recent> recent;
+    juce::ThreadPool loader { 1 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ThemeScreenshotPreview)
 };
@@ -10795,10 +10917,6 @@ void NinjamVst3AudioProcessorEditor::showThemeScreenshotPreview(const juce::Stri
             break;
         }
 
-    const auto screenshot = themeScreenshotHelpers::findScreenshot(themeName, themeFolder);
-    const auto image = screenshot.existsAsFile() ? themeScreenshotHelpers::loadImage(screenshot)
-                                                 : juce::Image{};
-
     // Anchor to the popup list while it's open so the preview sits beside the
     // list rather than the (narrower) picker, otherwise to the picker itself.
     auto anchor = themeScreenshotHelpers::openMenuScreenBounds();
@@ -10806,7 +10924,7 @@ void NinjamVst3AudioProcessorEditor::showThemeScreenshotPreview(const juce::Stri
     if (anchor.isEmpty())
         anchor = backgroundSelector.getScreenBounds();
 
-    themeScreenshotPreview->showScreenshot(themeName, image, anchor);
+    themeScreenshotPreview->showTheme(themeName, themeFolder, anchor);
 }
 
 void NinjamVst3AudioProcessorEditor::hideThemeScreenshotPreview()
@@ -11100,6 +11218,7 @@ void NinjamVst3AudioProcessorEditor::paintOverChildren(juce::Graphics& g)
         if (!btn.isVisible()) return;
         bool isOn = btn.getToggleState();
         auto bc   = btn.getBounds().toFloat();
+        if (!g.clipRegionIntersects(btn.getBounds().expanded(4))) return;
         auto centre = bc.getCentre();
         // Glow extends a few px outside the button, shaped as a rounded rect
         float gap = 4.0f;
@@ -12415,7 +12534,7 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
         }
     }
 
-    intervalDisplay.repaint();
+    intervalDisplay.refresh();
 
     // Advance video background frame if active (Windows only)
 #if JUCE_WINDOWS
@@ -12434,8 +12553,8 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
         {
             backgroundImage = std::move(frame);
             lastVideoBackgroundRepaintMs = nowMs;
-            backgroundComponent.setBackgroundImage(backgroundImage);
-            userList.setBackgroundImage(backgroundImage);
+            backgroundComponent.setBackgroundImage(backgroundImage, true);
+            userList.setBackgroundImage(backgroundImage, true);
         }
     }
 #endif
@@ -16115,6 +16234,22 @@ void UserChannelStrip::paintOverChildren(juce::Graphics& g)
     }
 }
 
+juce::Rectangle<int> UserChannelStrip::getMeterBounds() const
+{
+    const auto slider = volumeSlider.getBounds();
+    return isHorizontalLayout
+        ? juce::Rectangle<int>(slider.getRight() + 4, slider.getY(), 18, slider.getHeight())
+        : juce::Rectangle<int>(slider.getX(), slider.getBottom(), slider.getWidth(), 8);
+}
+
+juce::Rectangle<int> UserChannelStrip::getChannelMeterBounds(int channel) const
+{
+    const auto slider = channelSliders[channel].getBounds();
+    return isHorizontalLayout
+        ? juce::Rectangle<int>(slider.getRight() + 1, slider.getY(), 8, slider.getHeight())
+        : juce::Rectangle<int>(slider.getX(), slider.getBottom() + 1, slider.getWidth(), 8);
+}
+
 void UserChannelStrip::paint(juce::Graphics& g)
 {
     g.fillAll(juce::Colours::black.withAlpha(0.45f));
@@ -16125,14 +16260,9 @@ void UserChannelStrip::paint(juce::Graphics& g)
     const bool multiChan = isMultiChanPeer && remotePeakCount > 1;
     const bool showMultiMeter = false;
 
+    const auto meterBounds = getMeterBounds();
     if (isHorizontalLayout)
     {
-        auto sliderBounds = volumeSlider.getBounds();
-        constexpr int meterWidth = 18;
-        constexpr int meterGap = 4;
-        juce::Rectangle<int> meterBounds(sliderBounds.getRight() + meterGap, sliderBounds.getY(),
-                                         meterWidth, sliderBounds.getHeight());
-
         if (showMultiMeter)
             MasterPeakMeter::drawVerticalMultiMeter(g, meterBounds, channelPeaks, remotePeakCount);
         else
@@ -16140,11 +16270,6 @@ void UserChannelStrip::paint(juce::Graphics& g)
     }
     else
     {
-        auto sliderBounds = volumeSlider.getBounds();
-        constexpr int meterHeight = 8;
-        juce::Rectangle<int> meterBounds(sliderBounds.getX(), sliderBounds.getBottom(),
-                                         sliderBounds.getWidth(), meterHeight);
-
         if (showMultiMeter)
             MasterPeakMeter::drawHorizontalMultiMeter(g, meterBounds, channelPeaks, remotePeakCount);
         else
@@ -16158,21 +16283,10 @@ void UserChannelStrip::paint(juce::Graphics& g)
             if (!channelSliders[ch].isVisible())
                 continue;
 
-            auto sliderBounds = channelSliders[ch].getBounds();
             if (isHorizontalLayout)
-            {
-                constexpr int meterWidth = 8;
-                juce::Rectangle<int> meterBounds(sliderBounds.getRight() + 1, sliderBounds.getY(),
-                                                 meterWidth, sliderBounds.getHeight());
-                MasterPeakMeter::drawVerticalMonoMeter(g, meterBounds, channelPeaks[ch]);
-            }
+                MasterPeakMeter::drawVerticalMonoMeter(g, getChannelMeterBounds(ch), channelPeaks[ch]);
             else
-            {
-                constexpr int meterHeight = 8;
-                juce::Rectangle<int> meterBounds(sliderBounds.getX(), sliderBounds.getBottom() + 1,
-                                                 sliderBounds.getWidth(), meterHeight);
-                MasterPeakMeter::drawHorizontalMonoMeter(g, meterBounds, channelPeaks[ch]);
-            }
+                MasterPeakMeter::drawHorizontalMonoMeter(g, getChannelMeterBounds(ch), channelPeaks[ch]);
         }
     }
 }
@@ -16378,6 +16492,7 @@ void UserChannelStrip::updateInfo(const NinjamVst3AudioProcessor::UserInfo& info
         isExpanded = false;
         expandButton.setButtonText(isHorizontalLayout ? ">" : "v");
         dbLabel.setText("", juce::dontSendNotification);
+        repaint();
 
         for (int i = 0; i < kMaxRemoteCh; ++i)
         {
@@ -16518,6 +16633,9 @@ void UserChannelStrip::timerCallback()
 
     if (std::abs(peakL - currentPeakL) > 0.001f || std::abs(peakR - currentPeakR) > 0.001f)
     {
+        // Only the meter itself, not the whole strip with its sliders and buttons.
+        if (MasterPeakMeter::looksDifferent(currentPeakL, peakL) || MasterPeakMeter::looksDifferent(currentPeakR, peakR))
+            repaint(getMeterBounds().expanded(3)); // plus the over-0 dB glow around it
         currentPeakL = peakL;
         currentPeakR = peakR;
         float peak = juce::jmax(currentPeakL, currentPeakR);
@@ -16527,7 +16645,6 @@ void UserChannelStrip::timerCallback()
         const auto dbText = juce::String(db, 1) + " dB";
         if (dbLabel.getText() != dbText)
             dbLabel.setText(dbText, juce::dontSendNotification);
-        needRepaint = true;
     }
 
     // Update per-NINJAM-channel peaks for multichan peers (used by collapsed multi-meter + expanded rows)
@@ -16540,8 +16657,9 @@ void UserChannelStrip::timerCallback()
             displayedPeak = juce::jmax(displayedPeak, chPeak);
             if (std::abs(chPeak - channelPeaks[ch]) > 0.001f)
             {
+                if (isExpanded && MasterPeakMeter::looksDifferent(channelPeaks[ch], chPeak))
+                    repaint(getChannelMeterBounds(ch).expanded(3));
                 channelPeaks[ch] = chPeak;
-                needRepaint = true;
             }
         }
     }
@@ -16790,10 +16908,12 @@ UserListComponent::~UserListComponent()
 
 void UserListComponent::paint(juce::Graphics& g)
 {
-    if (backgroundImage.isValid())
+    if (!backgroundImage.isValid())
+        g.fillAll(juce::Colours::black.withAlpha(0.30f));
+    else if (backgroundIsVideoFrame)
         g.drawImageWithin(backgroundImage, 0, 0, getWidth(), getHeight(), juce::RectanglePlacement::fillDestination);
     else
-        g.fillAll(juce::Colours::black.withAlpha(0.30f));
+        scaledBackground.draw(g, backgroundImage, getWidth(), getHeight());
 
     // Transparent black tint over the mixer area (both main window and popout)
     g.fillAll(juce::Colours::black.withAlpha(0.30f));
@@ -16937,9 +17057,11 @@ void UserListComponent::updateSizeButtons()
     }
 }
 
-void UserListComponent::setBackgroundImage(juce::Image img)
+void UserListComponent::setBackgroundImage(juce::Image img, bool isVideoFrame)
 {
     backgroundImage = std::move(img);
+    backgroundIsVideoFrame = isVideoFrame;
+    scaledBackground.clear();
     repaint();
 }
 

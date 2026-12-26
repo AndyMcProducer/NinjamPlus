@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.12.2 - 2026-12-26
+
+### Lower CPU Use in the Main Window
+
+- Redraw meters, the interval bar and player strips only where something changed, instead of redrawing them in full about 33 times a second.
+- Scale the skin photo once per window size instead of on every redraw.
+- Load skin picker previews in the background, so the first preview no longer pauses the app.
+
+### OBS Scene and Cameras
+
+- Update the OBS camera scene faster when people join or leave, without reloading the other cameras.
+- Play the local camera without the added sync delay.
+
+### Fixes
+
+- Linux standalone: the interface now follows the window when it is resized or maximised.
+- macOS: fix app packaging so the standalone can be signed.
+
 ## v0.12.1 - 2026-12-23
 
 ### Hidden Messages Replace the Control Channel
