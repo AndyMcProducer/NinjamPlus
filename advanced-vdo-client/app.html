@@ -374,7 +374,7 @@
         }
 
         function cameraLabelBufferMode(label) {
-            const raw = String(label || '').toLowerCase();
+            const raw = String(label || '').replace(/\s*\[cam [^\]]*\]/ig, '').toLowerCase();
             return /\[(rt|realtime|real-time)\]/.test(raw) || /(^|[\s_-])(rt|realtime|real-time)($|[\s_-])/.test(raw)
                 ? 'realtime'
                 : 'sync';
@@ -934,7 +934,8 @@
         function resolveUserKeyFromLabel(label) {
             vdoState.lastResolveSource = '';
             vdoState.lastResolveDiagnostic = '';
-            const normalizedLabel = normalizeUserId(label);
+            // Extra cameras are labelled "name [cam xyz]" and follow "name".
+            const normalizedLabel = normalizeUserId(String(label || '').replace(/\s*\[cam [^\]]*\]/ig, ''));
             if (!normalizedLabel || isServerBotUserId(normalizedLabel)) {
                 return '';
             }
@@ -2760,7 +2761,13 @@
 
         // Used by the header's "Copy camera link" button, so a second computer
         // joins with the same room, name and video settings as the built-in camera.
-        window.buildCameraLink = buildIframeUrl;
+        window.buildCameraLink = function (cameraName, pushId) {
+            const url = new URL(buildIframeUrl());
+            url.searchParams.set('label', localVdoLabel() + ' [cam ' + cameraName + ']');
+            // Each camera needs its own VDO.Ninja stream ID.
+            url.searchParams.set('push', pushId);
+            return url.toString();
+        };
 
         function handleVdoMessage(data) {
             if (!data || typeof data !== 'object') {

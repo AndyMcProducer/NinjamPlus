@@ -98,7 +98,8 @@ public:
                          std::function<juce::String()> zapBrowserCameraStateIn,
                          std::function<juce::String()> zapBrowserCameraDisableIn,
                          std::function<bool(const juce::MemoryBlock&, const juce::String&, const juce::String&, bool, double, double, int, int)> zapBrowserFrameConsumerIn,
-                         std::function<bool(const juce::String&)> vdoPeerSyncConsumerIn)
+                         std::function<bool(const juce::String&)> vdoPeerSyncConsumerIn,
+                         bool lanViewOnlyIn = false)
         : juce::Thread("NINJAMVideoHelperServer"),
           intervalPayloadProvider(std::move(intervalPayloadProviderIn)),
           zapFrameListProvider(std::move(zapFrameListProviderIn)),
@@ -107,7 +108,8 @@ public:
           zapBrowserCameraState(std::move(zapBrowserCameraStateIn)),
           zapBrowserCameraDisable(std::move(zapBrowserCameraDisableIn)),
           zapBrowserFrameConsumer(std::move(zapBrowserFrameConsumerIn)),
-          vdoPeerSyncConsumer(std::move(vdoPeerSyncConsumerIn))
+          vdoPeerSyncConsumer(std::move(vdoPeerSyncConsumerIn)),
+          lanViewOnly(lanViewOnlyIn)
     {
         reloadStaticContent();
     }
@@ -131,7 +133,7 @@ public:
         for (int port = firstPort; port <= lastPort; ++port)
         {
             auto candidate = std::make_unique<juce::StreamingSocket>();
-            if (!candidate->createListener(port, "127.0.0.1"))
+            if (!candidate->createListener(port, lanViewOnly ? juce::String() : juce::String("127.0.0.1")))
                 continue;
 
             listener = std::move(candidate);
@@ -152,6 +154,10 @@ public:
             listener->close();
         stopThread(500);
         clientThreadPool.removeAllJobs(true, 1000);
+        {
+            const juce::ScopedLock lock(lanServerLock);
+            lanServer.reset();
+        }
         listener.reset();
         listenPort.store(0);
     }
@@ -186,6 +192,37 @@ private:
     std::function<juce::String()> zapBrowserCameraDisable;
     std::function<bool(const juce::MemoryBlock&, const juce::String&, const juce::String&, bool, double, double, int, int)> zapBrowserFrameConsumer;
     std::function<bool(const juce::String&)> vdoPeerSyncConsumer;
+    // Second, view-only server for another computer on the same network.
+    const bool lanViewOnly = false;
+    juce::CriticalSection lanServerLock;
+    std::unique_ptr<LocalVideoHttpServer> lanServer;
+
+    static juce::String findLanAddress()
+    {
+        const auto addresses = juce::IPAddress::getAllAddresses(false);
+        for (const char* prefix : { "192.168.", "10.", "172." })
+            for (const auto& address : addresses)
+                if (address.toString().startsWith(prefix))
+                    return address.toString();
+        return {};
+    }
+
+    // Started on the first request. Returns "http://address:port", or nothing.
+    juce::String startLanView()
+    {
+        const juce::ScopedLock lock(lanServerLock);
+        if (lanServer == nullptr)
+        {
+            auto server = std::make_unique<LocalVideoHttpServer>(intervalPayloadProvider,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+            if (!server->start(8200, 8219))
+                return {};
+            lanServer = std::move(server);
+        }
+        const auto address = findLanAddress();
+        return address.isEmpty() ? juce::String() : "http://" + address + ":" + juce::String(lanServer->getPort());
+    }
+
     std::unique_ptr<juce::StreamingSocket> listener;
     std::atomic<int> listenPort { 0 };
     juce::String helperIndexHtml;
@@ -1983,6 +2020,35 @@ setInterval(refresh,33);
         const juce::String path = requestTarget.upToFirstOccurrenceOf("?", false, false).trim();
         const bool isHead = (method == "HEAD");
 
+        // Other computers may only read what the video view needs.
+        if (lanViewOnly)
+        {
+            const bool allowedPath = path == "/app" || path == "/intervals" || path == "/icon.png"
+                || path == "/PoweredByVDONinja.png" || path == "/masks/cloud.png";
+            if (!allowedPath || !(method == "GET" || isHead))
+            {
+                HttpResponse response;
+                response.statusCode = 403;
+                response.statusText = "Forbidden";
+                return response;
+            }
+        }
+
+        if (path == "/lan-view-link")
+        {
+            HttpResponse response;
+            response.contentType = "text/plain; charset=utf-8";
+            response.noStore = true;
+            if (method != "POST" || getQueryParam(requestTarget, "token") != helperRequestToken)
+            {
+                response.statusCode = 403;
+                response.statusText = "Forbidden";
+                return response;
+            }
+            response.body = makeUtf8Body(startLanView());
+            return response;
+        }
+
         if (path.isEmpty() || path == "/" || path == "/buffer-room" || path == "/sync-buffer-room" || path == "/index.html")
         {
             HttpResponse response;
@@ -2327,6 +2393,7 @@ setInterval(refresh,33);
         helperAppHtml = juce::String::fromUTF8(reinterpret_cast<const char*>(ninjamplus::embedded::vdoAppHtml),
                                               (int) ninjamplus::embedded::vdoAppHtmlSize);
         helperAppHtml = helperAppHtml.replace("__NINJAM_HELPER_TOKEN__", helperRequestToken);
+        helperIndexHtml = helperIndexHtml.replace("__NINJAM_HELPER_TOKEN__", helperRequestToken);
 
         auto loadEmbeddedPng = [](juce::MemoryBlock& destination, const unsigned char* data, std::size_t size)
         {

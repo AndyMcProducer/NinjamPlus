@@ -390,7 +390,8 @@
                 </select>
             </label>
             <button id="obsBtn">Copy OBS Link</button>
-            <button id="cameraLinkBtn" type="button" title="Copy a link that sends the camera of another computer or phone into this room">Copy camera link</button>
+            <button id="lanViewBtn" type="button" title="Copy a link that shows the synced cameras on another computer on your network">Copy 2nd computer link</button>
+            <button id="cameraLinkBtn" type="button" title="Add another camera on this or another device. It follows your sync timing.">Add camera</button>
             <button id="directorBtn" type="button" title="Open the VDO.Ninja director page for this room in a new tab">Director</button>
         </div>
         <div class="camera-tools">
@@ -760,9 +761,34 @@
                 statusText.textContent = 'Camera link not ready yet';
                 return;
             }
-            copyTextToClipboard(frame.buildCameraLink())
-                .then(function () { statusText.textContent = 'Camera link copied. Open it on the other computer.'; })
-                .catch(function () { statusText.textContent = 'Could not copy camera link'; });
+            let cameras = {};
+            try { cameras = JSON.parse(localStorage.getItem('ninjamExtraCameras') || '{}') || {}; } catch (e) {}
+            const name = String(window.prompt('Name for this camera (for example Webcam, HDMI or iPhone):') || '')
+                .replace(/[^A-Za-z0-9 _-]/g, '').trim().slice(0, 20);
+            if (!name) {
+                return;
+            }
+            const key = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (!key) {
+                statusText.textContent = 'Use letters or numbers in the camera name';
+                return;
+            }
+            if (cameras[key] && !window.confirm('"' + name + '" already exists. Copy its link again? Only use it on the same camera.')) {
+                return;
+            }
+            if (!cameras[key]) {
+                cameras[key] = 'cam' + key.slice(0, 12) + Math.random().toString(36).slice(2, 8);
+                try { localStorage.setItem('ninjamExtraCameras', JSON.stringify(cameras)); } catch (e) {}
+            }
+            const link = frame.buildCameraLink(name, cameras[key]);
+            copyTextToClipboard(link)
+                .then(function () {
+                    statusText.textContent = 'Link for camera "' + name + '" copied';
+                    if (window.confirm('Link copied. Open this camera on THIS computer now? (Cancel if it is for another device.)')) {
+                        window.open(link, '_blank', 'noopener');
+                    }
+                })
+                .catch(function () { window.prompt('Copy this camera link:', link); });
         });
 
         document.getElementById('directorBtn').addEventListener('click', function () {
@@ -1569,6 +1595,24 @@
             }
             tick();
         }
+
+        document.getElementById('lanViewBtn').addEventListener('click', function () {
+            fetch('/lan-view-link?token=' + encodeURIComponent('__NINJAM_HELPER_TOKEN__'), { method: 'POST', cache: 'no-store' })
+                .then(function (res) { return res.ok ? res.text() : ''; })
+                .then(function (base) {
+                    if (!base) {
+                        statusText.textContent = 'No network address found';
+                        return;
+                    }
+                    const local = new URL(buildObsUrl());
+                    local.searchParams.delete('intervalSource');
+                    const link = base + local.pathname + local.search;
+                    return copyTextToClipboard(link).then(function () {
+                        statusText.textContent = '2nd computer link copied: ' + base;
+                    });
+                })
+                .catch(function () { statusText.textContent = 'Could not copy 2nd computer link'; });
+        });
 
         obsBtn.addEventListener('click', function () {
             const slot = normalizeObsSlot(obsSource ? obsSource.value : '0');

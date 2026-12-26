@@ -16925,12 +16925,12 @@ void UserChannelStrip::setClipEnabled(bool enabled)
 
 void UserChannelStrip::timerCallback()
 {
-    // Mute a remote user whose pre-fader level reaches +6 dB. The mute stays on
+    // Mute a remote user whose pre-fader level reaches +12 dB. The mute stays on
     // until the listener presses M again. Runs before the visibility checks so it
     // also works while the strip is hidden or UI work is deferred.
     // NINJAM soft-clips received audio (softclip_to_minus2db in njclient.cpp),
-    // so a +6 dB input (1.995 linear) arrives here as about 0.7895.
-    constexpr float kLoudMuteTriggerLin = 0.7895f;
+    // so a +12 dB input (3.981 linear) arrives here as about 0.8232.
+    constexpr float kLoudMuteTriggerLin = 0.8232f;
     // Meter values lag a fader move, so wait before trusting them again.
     if (!muteButton.getToggleState()
         && juce::Time::getMillisecondCounterHiRes() - lastVolumeChangeMs > 1500.0
@@ -16939,7 +16939,7 @@ void UserChannelStrip::timerCallback()
     {
         muteButton.setToggleState(true, juce::dontSendNotification);
         muteChanged();
-        processor.addSystemChatMessage("Muted " + userInfo.name + ": audio reached +6 dB. Press M to unmute.");
+        processor.addSystemChatMessage("Muted " + userInfo.name + ": audio reached +12 dB. Press M to unmute.");
         repaint();
     }
 
