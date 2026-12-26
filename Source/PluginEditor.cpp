@@ -8892,7 +8892,7 @@ void ThemePreviewComboBox::showPopup()
     const auto selectedId = getSelectedId();
 
     juce::PopupMenu menu;
-    if (false) // Video Background entry hidden
+    if (showVideoBgEntry && onVideoBgToggled != nullptr && isVideoBgEnabled != nullptr)
     {
         menu.addItem(videoBgItemId, "Video Background", true, isVideoBgEnabled());
         menu.addSeparator();
@@ -9620,7 +9620,7 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
 
     addAndMakeVisible(hideCrapButton);
     hideCrapButton.setClickingTogglesState(true);
-    hideCrapButton.setTooltip("Hide or show the extra controls");
+    hideCrapButton.setTooltip("Hide or show the extra controls. Right-click to choose which.");
     hideCrapButton.onClick = [this] { setCrapHidden(hideCrapButton.getToggleState()); };
 
     addAndMakeVisible(bpiPopoutButton);
@@ -10762,14 +10762,18 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     }
     else
     {
-        setSize(getWidth() > 0 ? getWidth() : 1280,
-                getHeight() > 0 ? getHeight() : 720);
+        if (lastSavedEditorWidth >= 1024 && lastSavedEditorHeight >= 540)
+            setSize(juce::jmin(2200, lastSavedEditorWidth), juce::jmin(1500, lastSavedEditorHeight));
+        else
+            setSize(getWidth() > 0 ? getWidth() : 1280,
+                    getHeight() > 0 ? getHeight() : 720);
     }
 
-    layoutButton.setToggleState(true, juce::dontSendNotification);
-    layoutToggled();
     enforceHiddenFeaturesOff();
     relayoutNow();
+
+    juce::Component::SafePointer<NinjamVst3AudioProcessorEditor> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] { if (safeThis != nullptr) safeThis->restorePopouts(); });
 }
 
 void NinjamVst3AudioProcessorEditor::showVst3RackWindow()
@@ -11345,63 +11349,60 @@ void NinjamVst3AudioProcessorEditor::resized()
 
     auto area = getLocalBounds().reduced(10);
 
-    const bool crapHidden = hideCrapButton.getToggleState();
+    auto hid = [this](const char* id) { return isItemHidden(id); };
+    backgroundSelector.showVideoBgEntry = !hid("videobg");
 
     // Bottom: Interval Display
-    auto bottomRow = area.removeFromBottom(62);
-    bpiPopoutButton.setBounds(bottomRow.removeFromRight(40).withTrimmedTop(21));
-    bottomRow.removeFromRight(4);
-    intervalDisplay.setBounds(bottomRow);
-    area.removeFromBottom(10);
+    if (!(hid("bpibar") && hid("bpibutton")))
+    {
+        auto bottomRow = area.removeFromBottom(62);
+        if (!hid("bpibutton"))
+        {
+            bpiPopoutButton.setBounds(bottomRow.removeFromRight(40).withTrimmedTop(21));
+            bottomRow.removeFromRight(4);
+        }
+        intervalDisplay.setBounds(bottomRow);
+        area.removeFromBottom(10);
+    }
 
     auto topRow = area.removeFromTop(30);
     // Right side of top row (right to left): ?, options cog, skin picker,
     // record controls. The clock lives in the footer and the video-background
     // switch lives at the top of the skin list.
-    hideCrapButton.setButtonText(crapHidden ? "Show the crap" : "Hide the crap");
+    auto place = [&hid](juce::Component& comp, const char* id, juce::Rectangle<int>& row, int width, int gap, bool fromRight)
+    {
+        if (hid(id))
+        {
+            comp.setBounds({});
+            return;
+        }
+        comp.setBounds(fromRight ? row.removeFromRight(width) : row.removeFromLeft(width));
+        if (fromRight) row.removeFromRight(gap); else row.removeFromLeft(gap);
+    };
+
+    hideCrapButton.setButtonText(hideCrapButton.getToggleState() ? "Show the crap" : "Hide the crap");
     hideCrapButton.setBounds(topRow.removeFromRight(104));
     topRow.removeFromRight(6);
+    place(aboutButton, "about", topRow, 28, 4, true);
+    place(optionsButton, "options", topRow, 32, 6, true);
+    place(backgroundSelector, "skin", topRow, 76, 6, true);
+    place(recordButton, "record", topRow, 56, 3, true);
+    place(recordFolderButton, "record", topRow, 66, 6, true);
     serverLabel.setBounds({});
-    if (crapHidden)
+    // Connect/Disconnect sits near the left edge so resizing can't squeeze it out.
+    place(serverListButton, "servers", topRow, 68, 4, false);
+    connectButton.setBounds(topRow.removeFromLeft(86));
+    topRow.removeFromLeft(6);
+    place(serverField, "login", topRow, 140, 4, false);
+    place(userLabel, "login", topRow, 45, 0, false);
+    place(userField, "login", topRow, 80, 4, false);
+    place(anonymousButton, "anonymous", topRow, 90, 4, false);
+    if (!anonymousButton.getToggleState())
     {
-        for (juce::Component* comp : std::initializer_list<juce::Component*> { &aboutButton, &optionsButton,
-                 &backgroundSelector, &recordButton, &recordFolderButton, &serverListButton, &serverField,
-                 &userLabel, &userField, &passLabel, &passField, &statusLabel })
-            comp->setBounds({});
-        connectButton.setBounds(topRow.removeFromLeft(86));
-        topRow.removeFromLeft(6);
-        transmitButton.setBounds(topRow.removeFromLeft(52));
+        place(passLabel, "login", topRow, 60, 0, false);
+        place(passField, "login", topRow, 86, 4, false);
     }
-    else
-    {
-        aboutButton.setBounds(topRow.removeFromRight(28));
-        topRow.removeFromRight(4);
-        optionsButton.setBounds(topRow.removeFromRight(32));
-        topRow.removeFromRight(6);
-        backgroundSelector.setBounds(topRow.removeFromRight(76));
-        topRow.removeFromRight(6);
-        recordButton.setBounds(topRow.removeFromRight(56));
-        topRow.removeFromRight(3);
-        recordFolderButton.setBounds(topRow.removeFromRight(66));
-        topRow.removeFromRight(6);
-        // Connect/Disconnect sits near the left edge so resizing can't squeeze it out.
-        serverListButton.setBounds(topRow.removeFromLeft(68));
-        topRow.removeFromLeft(4);
-        connectButton.setBounds(topRow.removeFromLeft(86));
-        topRow.removeFromLeft(6);
-        serverField.setBounds(topRow.removeFromLeft(140));
-        topRow.removeFromLeft(4);
-        userLabel.setBounds(topRow.removeFromLeft(45));
-        userField.setBounds(topRow.removeFromLeft(80));
-        topRow.removeFromLeft(4);
-        if (!anonymousButton.getToggleState())
-        {
-            passLabel.setBounds(topRow.removeFromLeft(60));
-            passField.setBounds(topRow.removeFromLeft(86));
-            topRow.removeFromLeft(4);
-        }
-        statusLabel.setBounds(topRow);
-    }
+    statusLabel.setBounds(hid("login") ? juce::Rectangle<int>() : topRow);
 
     area.removeFromTop(4);
 
@@ -11425,8 +11426,11 @@ void NinjamVst3AudioProcessorEditor::resized()
 
     // Users header first, then the chat column, then the footer: the chat
     // panel therefore starts below the header row instead of cutting into it.
+    bool headerEmpty = true;
+    for (const char* id : { "transmit", "chat", "monitor", "quality", "midirelay", "spread", "fx", "video", "sampler" })
+        headerEmpty = headerEmpty && hid(id);
     juce::Rectangle<int> usersHeader;
-    if (!crapHidden)
+    if (!headerEmpty)
     {
         usersHeader = area.removeFromTop(26);
         area.removeFromTop(6); // breathing room between this row and the mixer below
@@ -11440,13 +11444,7 @@ void NinjamVst3AudioProcessorEditor::resized()
     }
 
     // Footer row under the mixer (bottom-left): sync to host, metronome on/off, volume.
-    if (crapHidden)
-    {
-        for (juce::Component* comp : std::initializer_list<juce::Component*> { &syncButton, &metronomeMuteButton,
-                 &metronomeSlider, &onlineClockLabel })
-            comp->setBounds({});
-    }
-    else
+    if (!(hid("sync") && hid("metronome") && hid("clock") && hid("hostbpm")))
     {
         auto footerRow = area.removeFromBottom(30);
         area.removeFromBottom(4);
@@ -11476,13 +11474,13 @@ void NinjamVst3AudioProcessorEditor::resized()
                                                      serverMaxLocalChannels > 1 ? NinjamVst3AudioProcessor::maxLocalChannels : 1);
     numLocal = juce::jlimit(1, maxVisibleLocalChannels, numLocal);
 
-    const bool showSeparateVoiceChannel = false; // voice chat removed from the GUI
+    const bool showSeparateVoiceChannel = audioProcessor.canUseDedicatedVoiceChatChannel() && !hid("voice");
     addLocalChannelButton.setEnabled(maxVisibleLocalChannels > 1 && audioProcessor.getNumLocalChannels() < maxVisibleLocalChannels);
     removeLocalChannelButton.setEnabled(audioProcessor.getNumLocalChannels() > 1);
     // When popped out, make local channel columns the same width as remote strips (80px).
     // Otherwise use the normal narrower layout.
     const int localColWidth = usersPoppedOut ? 80 : 40;
-    int baseLocalWidth = 144;
+    int baseLocalWidth = showSeparateVoiceChannel ? 120 : (usersPoppedOut ? 80 : 140);
     int extraPerTrack = localColWidth;
     int voiceColumnWidth = showSeparateVoiceChannel ? 62 : 0;
     int localWidth = baseLocalWidth + voiceColumnWidth + (numLocal - 1) * extraPerTrack;
@@ -11493,57 +11491,45 @@ void NinjamVst3AudioProcessorEditor::resized()
     // already carved further up (before the chat column); its old 8px left margin is gone
     // too, so the controls start flush with the content edge and line up with the strip
     // beneath them.
-    if (crapHidden)
-    {
-        for (juce::Component* comp : std::initializer_list<juce::Component*> { &fxButton, &videoButton, &samplePadsButton })
-            comp->setBounds({});
-        auto topArea = juce::Rectangle<int>(transmitButton.getRight() + 6, transmitButton.getY(), 46, transmitButton.getHeight());
-        chatButton.setBounds(topArea);
-    }
-    else
+    const int masterWidth = hid("master") ? 0 : 190;
+    const int masterMeterWidth = 18;
+    const int masterControlColumnWidth = 70;
+    const int contentX = usersHeader.getX();
+    juce::ignoreUnused(contentX, chatReserve);
     {
         auto right = usersHeader.withTrimmedTop(1);
         right.removeFromRight(6);
-        chatButton.setBounds(right.removeFromRight(46));
-        right.removeFromRight(4);
-        videoButton.setBounds(right.removeFromRight(46));
-        right.removeFromRight(4);
-        fxButton.setBounds(right.removeFromRight(40));
-        right.removeFromRight(4);
-        samplePadsButton.setBounds(samplePadsButton.isVisible() ? right.removeFromRight(42) : juce::Rectangle<int>());
+        place(chatButton, "chat", right, 46, 4, true);
+        place(videoButton, "video", right, 46, 4, true);
+        place(samplePadsButton, "sampler", right, samplePadsButton.isVisible() ? 42 : 0, 4, true);
+        place(fxButton, "fx", right, 40, 4, true);
+        place(autoLevelButton, "autolevel", right, 86, 4, true);
+        place(layoutButton, "layout", right, 40, 4, true);
     }
-    // Left to right: Transmit, Monitor, Bitrate (quality), MIDI/OSC, Spread
-    // Outputs, Popout. The four leading controls are bunched together with
-    // the same small gap throughout so the row reads as one tidy group, and
-    // the cluster stays narrower than it was so nothing to its right moves.
-    if (crapHidden)
-    {
-        for (juce::Component* comp : std::initializer_list<juce::Component*> { &localMonitorButton, &qualityButton,
-                 &midiRelayTargetSelector, &spreadOutputsButton })
-            comp->setBounds({});
-    }
-    else
-    {
-        transmitButton.setBounds(usersHeader.removeFromLeft(52).withTrimmedTop(2));
-        usersHeader.removeFromLeft(6);
-        localMonitorButton.setBounds(usersHeader.removeFromLeft(46).withTrimmedTop(2));
-        usersHeader.removeFromLeft(6);
-        qualityButton.setBounds(usersHeader.removeFromLeft(30).withTrimmedTop(1));
-        usersHeader.removeFromLeft(6);
-        midiRelayTargetSelector.setBounds(usersHeader.removeFromLeft(34).withTrimmedTop(1));
-        usersHeader.removeFromLeft(12);
-        spreadOutputsButton.setBounds(usersHeader.removeFromLeft(140).withTrimmedTop(2));
-    }
+    auto leftRow = usersHeader.withTrimmedTop(1);
+    place(transmitButton, "transmit", leftRow, 52, 6, false);
+    place(localMonitorButton, "monitor", leftRow, 46, 6, false);
+    place(qualityButton, "quality", leftRow, 30, 6, false);
+    place(midiRelayTargetSelector, "midirelay", leftRow, 34, 12, false);
+    place(spreadOutputsButton, "spread", leftRow, 140, 6, false);
     maxChannelsLabel.setBounds({});
     // Hide the Connected Users label — no longer used
     usersLabel.setBounds(juce::Rectangle<int>());
 
     // Now split the remaining area into local / user / master
-    const int maxLocalWidth = juce::jmax(144, usersPoppedOut ? area.getWidth() : area.getWidth() - 200);
-    localWidth = juce::jmin(localWidth, maxLocalWidth);
-
+    int maxLocalWidth;
+    if (usersPoppedOut)
+        maxLocalWidth = area.getWidth() - masterWidth;
+    else
+        maxLocalWidth = area.getWidth() - masterWidth - 200; // leave some room for user area
+    if (maxLocalWidth < 200) maxLocalWidth = 200;
     mixerBackground.setBounds(area);
+    if (localWidth > maxLocalWidth)
+        localWidth = maxLocalWidth;
+
     auto localArea = area.removeFromLeft(localWidth);
+    auto masterArea = area.removeFromRight(masterWidth);
+    auto masterPulseBounds = masterArea;
     auto userArea = area;
 
     if (!usersPoppedOut)
@@ -11568,6 +11554,8 @@ void NinjamVst3AudioProcessorEditor::resized()
     localChordLabel.setBounds(localHeader.removeFromLeft(64));
     // Voice toggle on the far right (when no separate voice channel)
     juce::Rectangle<int> voiceToggleArea;
+    if (!showSeparateVoiceChannel && !hid("voice"))
+        voiceToggleArea = localHeader.removeFromRight(44);
     // CH / - / + stepper anchored to the RIGHT edge, just left of voice toggle.
     // It occupies exactly the width the old pair of buttons had (48px).
     auto stepperArea = localHeader.removeFromRight(48);
@@ -11606,7 +11594,7 @@ void NinjamVst3AudioProcessorEditor::resized()
         const int contentLeft = localInner.getRight() - columnWidth + meterWidth;
         const int contentRight = localInner.getRight();
         const int leftLimit = juce::jmax(localChordLabel.getRight() + 4, autoTuneArea.getRight() + 2);
-        const int rightLimit = localArea.getRight();
+        const int rightLimit = voiceToggleArea.isEmpty() ? localArea.getRight() : voiceToggleArea.getX();
         const int alignedLeft = juce::jmax(contentLeft, leftLimit);
         const int alignedRight = juce::jmin(contentRight, rightLimit);
         const int pairWidth = alignedRight - alignedLeft;
@@ -11693,8 +11681,29 @@ void NinjamVst3AudioProcessorEditor::resized()
         if (i == 0)
             vst3RackButton.setBounds(vstArea.reduced(1, 1));
         auto dbArea = col.removeFromBottom(16);
+        // The mono/stereo switch and the I/O picker share a single row on the
+        // channel strip, side by side above the level readout, with a couple
+        // of px between them so the pair reads as two separate buttons.
+        auto inputRow = col.removeFromBottom(hid("inputs") ? 0 : 20);
+        auto inputModeArea = inputRow.removeFromLeft(26);
+        inputRow.removeFromLeft(6);
+        auto inputArea = inputRow;
+        // A few px of air between the button row and the send knobs so the
+        // knobs don't sit on top of the buttons.
+        col.removeFromBottom(4);
+        auto sendArea = col.removeFromBottom(hid("revdel") ? 0 : 34);
+        // Inset the pair from the column edges and leave a gap between the two
+        // halves so the knobs and their captions don't crowd each other.
+        sendArea = sendArea.reduced(6, 0);
+        auto revArea = sendArea.removeFromLeft(juce::jmax(1, (sendArea.getWidth() - 6) / 2));
+        sendArea.removeFromLeft(6);
+        auto dlyArea = sendArea;
+        auto revLabelArea = revArea.removeFromTop(10);
+        auto dlyLabelArea = dlyArea.removeFromTop(10);
         localFaders[(size_t)i].setBounds(col);
         localPeakMeters[(size_t)i].setBounds(meterArea);
+        localInputSelectors[(size_t)i].setBounds(inputArea);
+        localInputModeSelectors[(size_t)i].setBounds(inputModeArea);
         localDbLabels[(size_t)i].setBounds(dbArea);
         // When single channel, reserve space on the right of the name for the AT button
         if (singleLocalChannel && i == 0)
@@ -11707,11 +11716,69 @@ void NinjamVst3AudioProcessorEditor::resized()
         {
             localChannelNameLabels[(size_t)i].setBounds(nameArea);
         }
+        localReverbSendLabels[(size_t)i].setBounds(revLabelArea);
+        localDelaySendLabels[(size_t)i].setBounds(dlyLabelArea);
         localChannelPulseBounds[(size_t)i] = pulseBounds.expanded(1);
 
+        auto revKnobArea = revArea;
+        auto dlyKnobArea = dlyArea;
+
+        // Keep the knobs a couple of px clear of the captions above them.
+        const int knobBoxH = juce::jmax(1, revKnobArea.getHeight() - 2);
+        int revKnobSize = juce::jmin(24, juce::jmin(revKnobArea.getWidth(), knobBoxH));
+        int dlyKnobSize = juce::jmin(24, juce::jmin(dlyKnobArea.getWidth(), knobBoxH));
+
+        juce::Rectangle<int> revKnobRect(0, 0, revKnobSize, revKnobSize);
+        juce::Rectangle<int> dlyKnobRect(0, 0, dlyKnobSize, dlyKnobSize);
+        revKnobRect = revKnobRect.withCentre(revKnobArea.getCentre());
+        dlyKnobRect = dlyKnobRect.withCentre(dlyKnobArea.getCentre());
+
+        localReverbSendKnobs[(size_t)i].setBounds(revKnobRect);
+        localDelaySendKnobs[(size_t)i].setBounds(dlyKnobRect);
     }
 
-    masterChannelPulseBounds = {};
+    auto masterInner = masterArea.reduced(4);
+    auto masterMeterArea = masterInner.removeFromRight(masterMeterWidth);
+    auto controlColumn = masterInner.removeFromLeft(masterControlColumnWidth);
+
+    // "Master" sits on the Limiter button's row, centred over its own fader.
+    limiterButton.setBounds(controlColumn.removeFromTop(20));
+    masterFaderLabel.setBounds(masterInner.removeFromTop(20));
+    masterInner.removeFromTop(2);
+    auto fxColumn = masterInner;
+
+    int bottomHeight = 70;
+    if (bottomHeight > controlColumn.getHeight())
+        bottomHeight = controlColumn.getHeight();
+
+    auto threshArea = controlColumn.removeFromTop(controlColumn.getHeight() - bottomHeight);
+    limiterThresholdSlider.setBounds(threshArea);
+
+    auto releaseBlock = controlColumn;
+    limiterReleaseLabel.setBounds(releaseBlock.removeFromTop(18));
+
+    auto knobArea = releaseBlock.reduced(6, 0);
+    int knobSize = juce::jmin(knobArea.getWidth(), knobArea.getHeight());
+    juce::Rectangle<int> knobRect(0, 0, knobSize, knobSize);
+    knobRect = knobRect.withCentre(knobArea.getCentre());
+    limiterReleaseSlider.setBounds(knobRect);
+
+    auto delayBlock = fxColumn.removeFromTop(70);
+    delayTimeLabel.setBounds(delayBlock.removeFromTop(16));
+    auto delayKnobBounds = delayBlock.reduced(4);
+    int delayKnobSize = juce::jmin(delayKnobBounds.getWidth(), delayKnobBounds.getHeight());
+    delayTimeSlider.setBounds(juce::Rectangle<int>(delayKnobSize, delayKnobSize).withCentre(delayKnobBounds.getCentre()));
+
+    fxColumn.removeFromTop(2);
+    delayDivisionSelector.setBounds(fxColumn.removeFromTop(22));
+    fxColumn.removeFromTop(2);
+    delayPingPongButton.setBounds(fxColumn.removeFromTop(22));
+
+    masterFader.setBounds(masterInner.removeFromTop(masterInner.getHeight() - 32));
+    masterDbLabel.setBounds(masterInner.removeFromTop(16));
+    masterLufsPeakLabel.setBounds(masterInner);
+    masterPeakMeter.setBounds(masterMeterArea);
+    masterChannelPulseBounds = hid("master") ? juce::Rectangle<int>() : masterPulseBounds.expanded(1);
 
     if (showDockedChat)
     {
@@ -11772,39 +11839,218 @@ void NinjamVst3AudioProcessorEditor::resized()
     markPersistentSettingsDirty();
 }
 
-// Controls that are permanently off screen. They still exist, so their
-// settings, automation and MIDI mappings keep working.
-void NinjamVst3AudioProcessorEditor::collapseHiddenControls()
+namespace
 {
-    for (juce::Component* comp : std::initializer_list<juce::Component*> {
-             &anonymousButton, &autoLevelButton, &layoutButton, &tempoLabel,
-             &voiceChatButton, &voiceChannelNameLabel, &voiceFader, &voicePeakMeter, &voiceInputSelector, &voiceDbLabel,
-             &limiterButton, &limiterThresholdSlider, &limiterReleaseSlider, &limiterReleaseLabel,
-             &masterFader, &masterFaderLabel, &masterDbLabel, &masterLufsPeakLabel, &masterPeakMeter,
-             &delayTimeLabel, &delayTimeSlider, &delayDivisionSelector, &delayPingPongButton })
-        comp->setBounds({});
+    struct HideableItem { const char* id; const char* label; bool hiddenByDefault; };
 
-    for (int i = 0; i < NinjamVst3AudioProcessor::maxLocalChannels; ++i)
-        for (juce::Component* comp : std::initializer_list<juce::Component*> {
-                 &localInputSelectors[(size_t)i], &localInputModeSelectors[(size_t)i],
-                 &localReverbSendKnobs[(size_t)i], &localDelaySendKnobs[(size_t)i],
-                 &localReverbSendLabels[(size_t)i], &localDelaySendLabels[(size_t)i] })
-            comp->setBounds({});
+    const HideableItem hideableItems[] = {
+        { "servers", "Servers button", true }, { "login", "Server, user and password fields", true },
+        { "anonymous", "Anonymous switch", true }, { "record", "Record controls", true },
+        { "skin", "Skin picker", true }, { "options", "Options", true }, { "about", "Help (?)", true },
+        { "transmit", "Transmit", false }, { "monitor", "Monitor Local", true }, { "quality", "Quality", true },
+        { "midirelay", "MIDI/OSC relay", true }, { "spread", "Spread Outputs", true }, { "layout", "Mixer layout switch", true },
+        { "autolevel", "Auto Level", true }, { "fx", "FX", true }, { "sampler", "Sample pads", true },
+        { "video", "Video", true }, { "videobg", "Video BG (skin menu)", true }, { "chat", "Chat button", false },
+        { "voice", "Voice chat channel", true }, { "inputs", "Input selectors", true }, { "revdel", "Rev / Del knobs", true },
+        { "master", "Master / limiter area", true }, { "sync", "Sync to host", true }, { "metronome", "Metronome", true },
+        { "clock", "Clock", true }, { "hostbpm", "Host BPM text", true }, { "bpibar", "BPI bar", false },
+        { "bpibutton", "BPI pop-out button", false }
+    };
+
+    juce::StringArray defaultHiddenItems()
+    {
+        juce::StringArray ids;
+        for (const auto& item : hideableItems)
+            if (item.hiddenByDefault)
+                ids.add(item.id);
+        return ids;
+    }
 }
 
-// The limiter and voice chat have no button any more, so keep them off.
+bool NinjamVst3AudioProcessorEditor::isItemHidden(const char* id) const
+{
+    return hideCrapButton.getToggleState() && hiddenItemIds.contains(id);
+}
+
+std::vector<juce::Component*> NinjamVst3AudioProcessorEditor::componentsForItem(const juce::String& id)
+{
+    if (id == "servers") return { &serverListButton };
+    if (id == "login") return { &serverField, &userLabel, &userField, &passLabel, &passField, &statusLabel };
+    if (id == "anonymous") return { &anonymousButton };
+    if (id == "record") return { &recordButton, &recordFolderButton };
+    if (id == "skin") return { &backgroundSelector };
+    if (id == "options") return { &optionsButton };
+    if (id == "about") return { &aboutButton };
+    if (id == "transmit") return { &transmitButton };
+    if (id == "monitor") return { &localMonitorButton };
+    if (id == "quality") return { &qualityButton };
+    if (id == "midirelay") return { &midiRelayTargetSelector };
+    if (id == "spread") return { &spreadOutputsButton };
+    if (id == "layout") return { &layoutButton };
+    if (id == "autolevel") return { &autoLevelButton };
+    if (id == "fx") return { &fxButton };
+    if (id == "sampler") return { &samplePadsButton };
+    if (id == "video") return { &videoButton };
+    if (id == "chat") return { &chatButton };
+    if (id == "voice") return { &voiceChatButton, &voiceChannelNameLabel, &voiceFader, &voicePeakMeter, &voiceInputSelector, &voiceDbLabel };
+    if (id == "master") return { &limiterButton, &limiterThresholdSlider, &limiterReleaseSlider, &limiterReleaseLabel,
+                                 &masterFader, &masterFaderLabel, &masterDbLabel, &masterLufsPeakLabel, &masterPeakMeter,
+                                 &delayTimeLabel, &delayTimeSlider, &delayDivisionSelector, &delayPingPongButton };
+    if (id == "sync") return { &syncButton };
+    if (id == "metronome") return { &metronomeMuteButton, &metronomeSlider };
+    if (id == "clock") return { &onlineClockLabel };
+    if (id == "hostbpm") return { &tempoLabel };
+    if (id == "bpibar") return { &intervalDisplay };
+    if (id == "bpibutton") return { &bpiPopoutButton };
+
+    std::vector<juce::Component*> result;
+    for (int i = 0; i < NinjamVst3AudioProcessor::maxLocalChannels; ++i)
+    {
+        if (id == "inputs")
+        {
+            result.push_back(&localInputSelectors[(size_t)i]);
+            result.push_back(&localInputModeSelectors[(size_t)i]);
+        }
+        if (id == "revdel")
+        {
+            result.push_back(&localReverbSendKnobs[(size_t)i]);
+            result.push_back(&localDelaySendKnobs[(size_t)i]);
+            result.push_back(&localReverbSendLabels[(size_t)i]);
+            result.push_back(&localDelaySendLabels[(size_t)i]);
+        }
+    }
+    return result;
+}
+
+juce::String NinjamVst3AudioProcessorEditor::itemIdForComponent(juce::Component* component)
+{
+    for (auto* c = component; c != nullptr && c != this; c = c->getParentComponent())
+        for (const auto& item : hideableItems)
+            for (auto* candidate : componentsForItem(item.id))
+                if (candidate == c)
+                    return item.id;
+    return {};
+}
+
+void NinjamVst3AudioProcessorEditor::setItemChosen(const juce::String& id, bool chosen)
+{
+    hiddenItemIds.removeString(id);
+    if (chosen)
+        hiddenItemIds.add(id);
+    enforceHiddenFeaturesOff();
+    relayoutNow();
+    markPersistentSettingsDirty();
+}
+
+// Right-click on the Hide button: the full list, so anything can be brought back.
+void NinjamVst3AudioProcessorEditor::showHideListMenu()
+{
+    juce::PopupMenu menu;
+    menu.addSectionHeader("Hidden by 'Hide the crap'");
+    int itemId = 1;
+    for (const auto& item : hideableItems)
+        menu.addItem(itemId++, item.label, true, hiddenItemIds.contains(item.id));
+    menu.addSeparator();
+    menu.addItem(1000, "Reset to default");
+    menu.addItem(1001, "Untick everything");
+
+    juce::Component::SafePointer<NinjamVst3AudioProcessorEditor> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&hideCrapButton), [safeThis](int result)
+    {
+        if (safeThis == nullptr || result == 0)
+            return;
+        if (result >= 1000)
+        {
+            safeThis->hiddenItemIds = result == 1000 ? defaultHiddenItems() : juce::StringArray();
+            safeThis->enforceHiddenFeaturesOff();
+            safeThis->relayoutNow();
+            safeThis->markPersistentSettingsDirty();
+            return;
+        }
+        const juce::String id = hideableItems[result - 1].id;
+        safeThis->setItemChosen(id, !safeThis->hiddenItemIds.contains(id));
+    });
+}
+
+void NinjamVst3AudioProcessorEditor::collapseHiddenControls()
+{
+    for (const auto& item : hideableItems)
+        if (isItemHidden(item.id))
+            for (auto* comp : componentsForItem(item.id))
+                comp->setBounds({});
+}
+
+// Anything that can't be reached while hidden is switched off.
 void NinjamVst3AudioProcessorEditor::enforceHiddenFeaturesOff()
 {
-    if (audioProcessor.isMasterLimiterEnabled())
+    if (hideCrapButton.getToggleState() && audioProcessor.isMasterLimiterEnabled())
     {
         audioProcessor.setMasterLimiterEnabled(false);
         limiterButton.setToggleState(false, juce::dontSendNotification);
     }
-    if (audioProcessor.isVoiceChatMode())
+    if (isItemHidden("voice") && audioProcessor.isVoiceChatMode())
     {
         audioProcessor.setVoiceChatMode(false);
         voiceChatButton.setToggleState(false, juce::dontSendNotification);
     }
+    if (isItemHidden("layout") && !layoutButton.getToggleState())
+    {
+        layoutButton.setToggleState(true, juce::dontSendNotification);
+        layoutToggled();
+    }
+}
+
+// Reopens the pop-outs where they were when the plugin or app was closed.
+void NinjamVst3AudioProcessorEditor::restorePopouts()
+{
+    auto onScreen = [](juce::Rectangle<int> r)
+    {
+        for (const auto& display : juce::Desktop::getInstance().getDisplays().displays)
+            if (display.userArea.intersects(r.withHeight(30)))
+                return true;
+        return false;
+    };
+    juce::ignoreUnused(onScreen);
+    if (restoreChatPopout && !chatPoppedOut && chatButton.getToggleState())
+        chatPopoutClicked();
+    if (restoreMixerPopout && !usersPoppedOut)
+        usersPopoutClicked();
+    if (restoreBpiPopout)
+        openBpiWindow();
+
+    // Queued after the pop-outs, which Ableton creates asynchronously.
+    juce::Component::SafePointer<NinjamVst3AudioProcessorEditor> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, onScreen]
+    {
+        if (safeThis == nullptr)
+            return;
+        auto apply = [&onScreen](juce::DocumentWindow* window, const juce::String& saved)
+        {
+            const auto r = juce::Rectangle<int>::fromString(saved);
+            if (window == nullptr || r.isEmpty() || !onScreen(r))
+                return;
+            if (window->isResizable())
+                window->setBounds(r);
+            else
+                window->setTopLeftPosition(r.getPosition());
+        };
+        apply(safeThis->chatWindow.get(), safeThis->chatPopoutBounds);
+        apply(safeThis->remoteUsersWindow.get(), safeThis->mixerPopoutBounds);
+        apply(safeThis->bpiWindow.get(), safeThis->bpiPopoutBounds);
+        safeThis->popoutsRestored = true;
+    });
+}
+
+void NinjamVst3AudioProcessorEditor::rememberPopoutLayout()
+{
+    if (!popoutsRestored)
+        return;
+    restoreChatPopout = chatPoppedOut;
+    restoreMixerPopout = usersPoppedOut;
+    restoreBpiPopout = bpiWindow != nullptr;
+    if (chatWindow != nullptr) chatPopoutBounds = chatWindow->getBounds().toString();
+    if (remoteUsersWindow != nullptr) mixerPopoutBounds = remoteUsersWindow->getBounds().toString();
+    if (bpiWindow != nullptr) bpiPopoutBounds = bpiWindow->getBounds().toString();
 }
 
 // Forces a layout even in Ableton, where resized() returns early if the size is unchanged.
@@ -12631,6 +12877,39 @@ void NinjamVst3AudioProcessorEditor::mouseDown(const juce::MouseEvent& event)
     if (!(event.mods.isPopupMenu() || event.mods.isRightButtonDown()))
         return;
 
+    if (start == &hideCrapButton)
+    {
+        if (event.eventTime != lastHideMenuEventTime)
+            showHideListMenu();
+        lastHideMenuEventTime = event.eventTime;
+        return;
+    }
+
+    // Text fields, drop-downs and Sync keep their own right-click menus.
+    const bool ownMenu = dynamic_cast<juce::TextEditor*>(start) != nullptr
+                         || dynamic_cast<juce::ComboBox*>(start) != nullptr;
+    const juce::String itemId = ownMenu ? juce::String() : itemIdForComponent(start);
+    bool hasMidiMenu = false;
+    for (auto* c = start; c != nullptr; c = c->getParentComponent())
+        hasMidiMenu = hasMidiMenu || midiTargetsByComponent.count(c) > 0;
+
+    if (itemId.isNotEmpty() && itemId != "sync" && !hasMidiMenu)
+    {
+        if (event.eventTime == lastHideMenuEventTime)
+            return;
+        lastHideMenuEventTime = event.eventTime;
+        juce::PopupMenu menu;
+        menu.addItem(1, "Hide with 'Hide the crap'", true, hiddenItemIds.contains(itemId));
+        juce::Component::SafePointer<NinjamVst3AudioProcessorEditor> safeThis(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({ event.getScreenX(), event.getScreenY(), 1, 1 }),
+                           [safeThis, itemId](int result)
+                           {
+                               if (safeThis != nullptr && result == 1)
+                                   safeThis->setItemChosen(itemId, !safeThis->hiddenItemIds.contains(itemId));
+                           });
+        return;
+    }
+
     for (auto* c = start; c != nullptr; c = c->getParentComponent())
     {
         if (c == &syncButton)
@@ -12742,6 +13021,12 @@ void NinjamVst3AudioProcessorEditor::showMidiLearnMenuForComponent(juce::Compone
         menu.addSubMenu("Clear Wire", clearWireMenu);
         menu.addSeparator();
     }
+    const juce::String hideItemId = itemIdForComponent(&component);
+    if (hideItemId.isNotEmpty())
+    {
+        menu.addItem(20, "Hide with 'Hide the crap'", true, hiddenItemIds.contains(hideItemId));
+        menu.addSeparator();
+    }
     menu.addItem(3, "OSC Learn");
     menu.addItem(4, "OSC Forget", oscSourceByTargetId.find(targetId) != oscSourceByTargetId.end());
     menu.addSeparator();
@@ -12753,8 +13038,13 @@ void NinjamVst3AudioProcessorEditor::showMidiLearnMenuForComponent(juce::Compone
     menu.addItem(12, "Forget All Learn Mappings");
     juce::Rectangle<int> popupAnchor(screenPos.x, screenPos.y, 1, 1);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&component).withTargetScreenArea(popupAnchor),
-                       [this, targetId, sampleFxSlot](int result)
+                       [this, targetId, sampleFxSlot, hideItemId](int result)
                        {
+                           if (result == 20)
+                           {
+                               setItemChosen(hideItemId, !hiddenItemIds.contains(hideItemId));
+                               return;
+                           }
                            if (sampleFxSlot >= 0 && result >= 1000 && result < 1100)
                            {
                                audioProcessor.setSamplePadFxSlotToSlotRouteEnabled(sampleFxSlot, result - 1000, false);
@@ -13198,6 +13488,9 @@ juce::String NinjamVst3AudioProcessorEditor::buildPersistentSettingsFingerprint(
     parts.add(passField.getText());
     parts.add(anonymousButton.getToggleState() ? "1" : "0");
     parts.add(hideCrapButton.getToggleState() ? "1" : "0");
+    parts.add(hiddenItemIds.joinIntoString(","));
+    for (auto* window : { chatWindow.get(), remoteUsersWindow.get(), bpiWindow.get() })
+        parts.add(window != nullptr ? window->getBounds().toString() : juce::String("-"));
     parts.add(layoutButton.getToggleState() ? "1" : "0");
     parts.add(chatButton.getToggleState() ? "1" : "0");
     parts.add(videoBgToggle.getToggleState() ? "1" : "0");
@@ -13247,6 +13540,14 @@ void NinjamVst3AudioProcessorEditor::savePersistentSettingsToDisk(bool includePr
     props.setValue("password", passField.getText());
     props.setValue("anonymous", anonymousButton.getToggleState());
     props.setValue("hideTheCrap", hideCrapButton.getToggleState());
+    props.setValue("hideItems", hiddenItemIds.joinIntoString(","));
+    rememberPopoutLayout();
+    props.setValue("restoreChatPopout", restoreChatPopout);
+    props.setValue("restoreMixerPopout", restoreMixerPopout);
+    props.setValue("restoreBpiPopout", restoreBpiPopout);
+    props.setValue("chatPopoutBounds", chatPopoutBounds);
+    props.setValue("mixerPopoutBounds", mixerPopoutBounds);
+    props.setValue("bpiPopoutBounds", bpiPopoutBounds);
     props.setValue("layoutVertical", layoutButton.getToggleState());
     props.setValue("chatVisible", chatButton.getToggleState());
     props.setValue("videoBgEnabled", videoBgToggle.getToggleState());
@@ -13386,8 +13687,20 @@ void NinjamVst3AudioProcessorEditor::loadPersistentSettingsFromDisk()
     anonymousButton.setToggleState(props.getBoolValue("anonymous", anonymousButton.getToggleState()), juce::dontSendNotification);
     anonymousToggled();
 
+    layoutButton.setToggleState(props.getBoolValue("layoutVertical", layoutButton.getToggleState()), juce::dontSendNotification);
     hideCrapButton.setToggleState(props.getBoolValue("hideTheCrap", false), juce::dontSendNotification);
-    layoutButton.setToggleState(true, juce::dontSendNotification); // always vertical mixer
+    if (props.containsKey("hideItems"))
+    {
+        hiddenItemIds.clear();
+        hiddenItemIds.addTokens(props.getValue("hideItems"), ",", "");
+        hiddenItemIds.removeEmptyStrings();
+    }
+    restoreChatPopout = props.getBoolValue("restoreChatPopout", false);
+    restoreMixerPopout = props.getBoolValue("restoreMixerPopout", false);
+    restoreBpiPopout = props.getBoolValue("restoreBpiPopout", false);
+    chatPopoutBounds = props.getValue("chatPopoutBounds");
+    mixerPopoutBounds = props.getValue("mixerPopoutBounds");
+    bpiPopoutBounds = props.getValue("bpiPopoutBounds");
     layoutToggled();
     updateLayoutButtonColor();
 

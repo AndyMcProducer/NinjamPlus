@@ -2798,6 +2798,7 @@ public:
     // isVideoBgEnabled supplies its tick.
     std::function<void()> onVideoBgToggled;
     std::function<bool()> isVideoBgEnabled;
+    bool showVideoBgEntry = true;
 
     void showPopup() override;
 };
@@ -2893,8 +2894,21 @@ private:
     IntervalDisplayComponent intervalDisplay;
 
     // --- Declutter GUI ---
-    juce::TextButton hideCrapButton { "Hide the crap" };
-    juce::TextButton bpiPopoutButton { "BPI" };
+    LeftClickOnlyTextButton hideCrapButton { "Hide the crap" };
+    LeftClickOnlyTextButton bpiPopoutButton { "BPI" };
+    juce::StringArray hiddenItemIds { "servers", "login", "anonymous", "record", "skin", "options", "about", "monitor",
+                                      "quality", "midirelay", "spread", "layout", "autolevel", "fx", "sampler", "video",
+                                      "videobg", "voice", "inputs", "revdel", "master", "sync", "metronome", "clock", "hostbpm" };
+    bool restoreChatPopout = false, restoreMixerPopout = false, restoreBpiPopout = false, popoutsRestored = false;
+    juce::String chatPopoutBounds, mixerPopoutBounds, bpiPopoutBounds;
+    juce::Time lastHideMenuEventTime;
+    bool isItemHidden(const char* id) const;
+    std::vector<juce::Component*> componentsForItem(const juce::String& id);
+    juce::String itemIdForComponent(juce::Component* component);
+    void setItemChosen(const juce::String& id, bool chosen);
+    void showHideListMenu();
+    void restorePopouts();
+    void rememberPopoutLayout();
     std::unique_ptr<juce::DocumentWindow> bpiWindow;
     EditorBackgroundComponent mixerBackground;
     juce::Image mixerImage;
