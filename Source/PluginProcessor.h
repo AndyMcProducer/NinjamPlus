@@ -209,6 +209,7 @@ public:
     void setUserOutput(int userIndex, int outputChannelIndex);
     bool setUserOutputToLinkAudio(int userIndex);
     void setUserLevel(int userIndex, float volume, float pan, bool isMuted, bool isSolo);
+    bool isAutoMuted(const juce::String& userName) const;
     void setUserVolume(int userIndex, float volume);
     float getUserPeak(int userIndex, int channelIndex); // 0=L, 1=R
     float getUserSourcePeak(int userIndex, int channelIndex); // pre-volume source peak, 0=L, 1=R
@@ -1143,6 +1144,9 @@ private:
     // Mute choices belong to a remote person, not their transient NINJAM roster index.
     // Entries survive roster removal so a rejoining person retains their setting.
     std::map<juce::String, bool> userMuteByName;
+    void autoMuteLoudUsers(); // message thread only
+    juce::StringArray autoMutedUsers;
+    double lastUserVolumeChangeMs = 0.0;
     std::map<int, juce::String> remoteUserNameByIndex;
 
     std::atomic<SyncMode> syncMode { SyncMode::off };

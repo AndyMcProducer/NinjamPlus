@@ -16925,21 +16925,10 @@ void UserChannelStrip::setClipEnabled(bool enabled)
 
 void UserChannelStrip::timerCallback()
 {
-    // Mute a remote user whose pre-fader level reaches +12 dB. The mute stays on
-    // until the listener presses M again. Runs before the visibility checks so it
-    // also works while the strip is hidden or UI work is deferred.
-    // NINJAM soft-clips received audio (softclip_to_minus2db in njclient.cpp),
-    // so a +12 dB input (3.981 linear) arrives here as about 0.8232.
-    constexpr float kLoudMuteTriggerLin = 0.8232f;
-    // Meter values lag a fader move, so wait before trusting them again.
-    if (!muteButton.getToggleState()
-        && juce::Time::getMillisecondCounterHiRes() - lastVolumeChangeMs > 1500.0
-        && juce::jmax(processor.getUserSourcePeak(userIndex, 0),
-                      processor.getUserSourcePeak(userIndex, 1)) >= kLoudMuteTriggerLin)
+    // The auto-mute itself runs in the processor; just mirror it on the button.
+    if (!muteButton.getToggleState() && processor.isAutoMuted(userInfo.name))
     {
         muteButton.setToggleState(true, juce::dontSendNotification);
-        muteChanged();
-        processor.addSystemChatMessage("Muted " + userInfo.name + ": audio reached +12 dB. Press M to unmute.");
         repaint();
     }
 
@@ -16969,6 +16958,7 @@ void UserChannelStrip::timerCallback()
 
     float displayedPeak = juce::jmax(peakL, peakR);
     bool needRepaint = false;
+    bool metersChanged = false;
 
     if (std::abs(peakL - currentPeakL) > 0.001f || std::abs(peakR - currentPeakR) > 0.001f)
     {
@@ -16981,7 +16971,7 @@ void UserChannelStrip::timerCallback()
         const auto dbText = juce::String(db, 1) + " dB";
         if (dbLabel.getText() != dbText)
             dbLabel.setText(dbText, juce::dontSendNotification);
-        needRepaint = true;
+        metersChanged = true;
     }
 
     // Update per-NINJAM-channel peaks for multichan peers (used by collapsed multi-meter + expanded rows)
@@ -16995,7 +16985,7 @@ void UserChannelStrip::timerCallback()
             if (std::abs(chPeak - channelPeaks[ch]) > 0.001f)
             {
                 channelPeaks[ch] = chPeak;
-                needRepaint = true;
+                metersChanged = true;
             }
         }
     }
@@ -17019,27 +17009,50 @@ void UserChannelStrip::timerCallback()
         needRepaint = true;
 
     const auto remoteChord = processor.getUserChordLabel(userIndex);
-    const auto remoteChordStats = "CPU " + juce::String(processor.getUserChordCpuPercent(userIndex), 2)
-                                + "%  MEM ~" + juce::String(processor.getUserChordMemoryKb(userIndex)) + " KB";
-    if (chordLabel.getText() != remoteChord)
+    const bool chordChanged = chordLabel.getText() != remoteChord;
+    if (chordChanged)
     {
         chordLabel.setText(remoteChord, juce::dontSendNotification);
         needRepaint = true;
     }
 
-    juce::String chordTooltip;
-    if (!processor.isChordDetectionEnabled())
-        chordTooltip = "Chord detection is off globally. Enable it in Options.";
-    else if (!processor.isUserChordDetectionEnabled(userIndex))
-        chordTooltip = "Chord detection is off for this user. Click to enable.";
-    else
-        chordTooltip = "Remote chord: " + remoteChord + "\n" + remoteChordStats + "\nClick to turn it off for this user.";
+    // Formatting the diagnostics is comparatively costly: once a second is enough.
+    if (chordChanged || nowMs - lastTooltipMs >= 1000.0)
+    {
+        lastTooltipMs = nowMs;
+        juce::String chordTooltip;
+        if (!processor.isChordDetectionEnabled())
+            chordTooltip = "Chord detection is off globally. Enable it in Options.";
+        else if (!processor.isUserChordDetectionEnabled(userIndex))
+            chordTooltip = "Chord detection is off for this user. Click to enable.";
+        else
+            chordTooltip = "Remote chord: " + remoteChord + "\nCPU "
+                         + juce::String(processor.getUserChordCpuPercent(userIndex), 2)
+                         + "%  MEM ~" + juce::String(processor.getUserChordMemoryKb(userIndex))
+                         + " KB\nClick to turn it off for this user.";
 
-    if (chordLabel.getTooltip() != chordTooltip)
-        chordLabel.setTooltip(chordTooltip);
+        if (chordLabel.getTooltip() != chordTooltip)
+            chordLabel.setTooltip(chordTooltip);
+    }
 
     if (needRepaint)
         repaint();
+    else if (metersChanged)
+    {
+        // Same areas as paint(): only the meter pixels need redrawing.
+        const auto slider = volumeSlider.getBounds();
+        repaint(isHorizontalLayout ? juce::Rectangle<int>(slider.getRight() + 4, slider.getY(), 18, slider.getHeight())
+                                   : juce::Rectangle<int>(slider.getX(), slider.getBottom(), slider.getWidth(), 8));
+        if (isExpanded && isMultiChanPeer)
+        {
+            for (int ch = 0; ch < remoteChannelCount; ++ch)
+            {
+                const auto b = channelSliders[ch].getBounds();
+                repaint(isHorizontalLayout ? juce::Rectangle<int>(b.getRight() + 1, b.getY(), 8, b.getHeight())
+                                           : juce::Rectangle<int>(b.getX(), b.getBottom() + 1, b.getWidth(), 8));
+            }
+        }
+    }
 }
 
 void UserChannelStrip::mouseDown(const juce::MouseEvent& event)
@@ -17094,7 +17107,6 @@ void UserChannelStrip::mouseUp(const juce::MouseEvent& event)
 
 void UserChannelStrip::volumeChanged()
 {
-    lastVolumeChangeMs = juce::Time::getMillisecondCounterHiRes();
     applyVolumesToProcessor();
 }
 

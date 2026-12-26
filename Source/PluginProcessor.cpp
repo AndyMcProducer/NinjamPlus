@@ -12604,6 +12604,10 @@ void NinjamVst3AudioProcessor::setUserLevel(int userIndex, float volume, float p
         remoteOpusUserSolo[(size_t)userIndex].store(isSolo, std::memory_order_relaxed);
     }
 
+    const auto previous = userBaseVolume.find(userIndex);
+    if (previous == userBaseVolume.end() || previous->second != volume)
+        lastUserVolumeChangeMs = juce::Time::getMillisecondCounterHiRes();
+
     userBaseVolume[userIndex] = volume;
     if (userIndex >= 0 && userIndex < numUsers)
     {
@@ -12619,6 +12623,8 @@ void NinjamVst3AudioProcessor::setUserLevel(int userIndex, float volume, float p
                 shortName = fullName;
             userVolumeByName[shortName] = volume;
             userMuteByName[shortName] = isMuted;
+            if (!isMuted)
+                autoMutedUsers.removeString(shortName);
         }
     }
     userPanOverrides[userIndex] = pan;
@@ -12626,6 +12632,40 @@ void NinjamVst3AudioProcessor::setUserLevel(int userIndex, float volume, float p
     {
         if (!isNinjamRemoteChannelVideoOnly(userIndex, i))
             ninjamClient.SetUserChannelState(userIndex, i, false, false, true, volume, true, pan, true, isMuted, true, isSolo);
+    }
+}
+
+bool NinjamVst3AudioProcessor::isAutoMuted(const juce::String& userName) const
+{
+    return autoMutedUsers.contains(userName.upToFirstOccurrenceOf("@", false, false));
+}
+
+// Mutes a remote user whose pre-fader level reaches +12 dB, until M is pressed.
+// NINJAM soft-clips received audio (softclip_to_minus2db in njclient.cpp), so a
+// +12 dB input (3.981 linear) arrives as about 0.8232.
+void NinjamVst3AudioProcessor::autoMuteLoudUsers()
+{
+    constexpr float kTrigger = 0.8232f;
+    // Legacy peaks lag a fader move, so wait before trusting them again.
+    if (juce::Time::getMillisecondCounterHiRes() - lastUserVolumeChangeMs < 1500.0)
+        return;
+
+    const int numUsers = ninjamClient.GetNumUsers();
+    for (int i = 0; i < numUsers; ++i)
+    {
+        if (juce::jmax(getUserSourcePeak(i, 0), getUserSourcePeak(i, 1)) < kTrigger)
+            continue;
+
+        for (const auto& user : getConnectedUsers())
+        {
+            if (user.index != i || user.isMuted)
+                continue;
+
+            const auto name = user.name.upToFirstOccurrenceOf("@", false, false);
+            setUserLevel(i, user.volume, user.pan, true, user.isSolo);
+            autoMutedUsers.addIfNotAlreadyThere(name);
+            addSystemChatMessage("Muted " + name + ": audio reached +12 dB. Press M to unmute.");
+        }
     }
 }
 
@@ -23832,6 +23872,7 @@ void NinjamVst3AudioProcessor::processPendingIntervalSyncMarkers(int localMarker
 void NinjamVst3AudioProcessor::timerCallback()
 {
     processPendingMediaItems();
+    autoMuteLoudUsers();
     vst3PluginRack.collectRetired();
     setLatencySamples(reportedOutputLatencySamples);
 

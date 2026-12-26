@@ -834,7 +834,7 @@ private:
     bool clipPulsing = false;
     bool isHorizontalLayout = false; // Default List view (strip is horizontal)
 
-    double lastVolumeChangeMs = 0.0;
+    double lastTooltipMs = 0.0;
 
     // Multi-channel remote support
     static constexpr int kMaxRemoteCh = 8;
