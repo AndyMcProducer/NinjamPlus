@@ -14994,6 +14994,9 @@ void NinjamVst3AudioProcessor::changeProgramName (int index, const juce::String&
 void NinjamVst3AudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     NinjamStartupTiming startupTiming("processor.prepareToPlay");
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+    audioDiagnostics.start();
+#endif
     intervalSyncSampleCounter.store(0, std::memory_order_relaxed);
     cachedNinjamTransportPos.store(0, std::memory_order_relaxed);
     cachedNinjamTransportLen.store(0, std::memory_order_relaxed);
@@ -20009,6 +20012,12 @@ void NinjamVst3AudioProcessor::ChatMessage_Callback(void* userData, NJClient* in
 void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+    AudioBlockDiagnostics::BlockScope diagnosticsBlock(audioDiagnostics, buffer, getSampleRate());
+    for (int bus = 0; bus < juce::jmin(2, getBusCount(false)); ++bus)
+        for (int ch = 0; ch < juce::jmin(2, getChannelCountOfBus(false, bus)); ++ch)
+            diagnosticsBlock.setOutputChannel(bus * 2 + ch, getChannelIndexInProcessBlockBuffer(false, bus, ch));
+#endif
     juce::AudioPlayHead::CurrentPositionInfo hostInfoAtBlock;
     bool gotHostPosition = false;
     if (auto* playHead = getPlayHead())
@@ -21125,7 +21134,14 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
             // rather than fought with per-block jumps.
             ninjamClient.GetPosition(&metronomeTransportStartPosition, &metronomeTransportLength);
             metronomeTransportBpi = juce::jmax(1, ninjamClient.GetBPI());
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+            diagnosticsBlock.mark(AudioBlockDiagnostics::engineStart);
+#endif
             ninjamClient.AudioProc(engineInputs, engineInputChannels, outputs, actualOutputChannels, numSamples, (int)getSampleRate(), runMonitorOnly);
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+            diagnosticsBlock.mark(AudioBlockDiagnostics::engineEnd);
+            diagnosticsBlock.record.engineRan = true;
+#endif
             if (metronomeTransportLength <= 0)
             {
                 int metronomeTransportEndPosition = 0;
@@ -21139,6 +21155,12 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
     }
     if (ninjamAudioProcessed)
         mixSelectedMetronomeIntoOutputs(outputs, actualOutputChannels, numSamples, getSampleRate(), metronomeTransportStartPosition, metronomeTransportLength, metronomeTransportBpi, runMonitorOnly);
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+    diagnosticsBlock.mark(AudioBlockDiagnostics::metronomeEnd);
+    diagnosticsBlock.record.intervalPosition = metronomeTransportStartPosition;
+    diagnosticsBlock.record.intervalLength = metronomeTransportLength;
+    diagnosticsBlock.record.hostPlaying = gotHostPosition && hostInfoAtBlock.isPlaying;
+#endif
 
     int numOutputBusesOut = getBusCount(false);
     if (gateForSync)
@@ -23722,8 +23744,80 @@ void NinjamVst3AudioProcessor::processPendingIntervalSyncMarkers(int localMarker
     }
 }
 
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+// Message thread. Describes routing and state without any names.
+void NinjamVst3AudioProcessor::updateAudioDiagnosticsContext()
+{
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    if (nowMs - lastDiagnosticsContextMs < 500.0)
+        return;
+    lastDiagnosticsContextMs = nowMs;
+
+    auto pairName = [](int channel)
+    {
+        const bool mono = (channel & 1024) != 0;
+        const int first = channel & 1023;
+        return mono ? juce::String(first + 1) + "(mono)" : juce::String(first + 1) + "/" + juce::String(first + 2);
+    };
+    auto onOff = [](bool on) { return juce::String(on ? "on" : "off"); };
+
+    juce::String text;
+    {
+        const juce::ScopedLock clientLock(ninjamClientLock);
+        const bool connected = ninjamClient.GetStatus() == NJClient::NJC_STATUS_OK;
+        const int numUsers = connected ? ninjamClient.GetNumUsers() : 0;
+        text << "connected=" << (connected ? "yes" : "no") << " users=" << numUsers << " routes=[";
+        for (int user = 0; user < numUsers; ++user)
+        {
+            int channels = 0;
+            for (int ch = 0; ch < 32; ++ch)
+                if (ninjamClient.GetUserChannelState(user, ch) != nullptr)
+                    ++channels;
+            text << (user > 0 ? ", " : "") << "#" << (user + 1) << ">"
+                 << pairName(ninjamClient.GetUserChannelOutput(user, 0)) << " ch=" << channels;
+        }
+        text << "] bpm=" << juce::String(ninjamClient.GetActualBPM(), 1) << " bpi=" << ninjamClient.GetBPI();
+    }
+
+    text << " metronomeOut=" << pairName(getMetronomeOutputChannel())
+         << " spread=" << onOff(isSpreadOutputsEnabled())
+         << " spreadFrom=" << pairName(spreadOutputStartPair.load(std::memory_order_relaxed) * 2)
+         << " activeOutputs=[";
+    bool firstBus = true;
+    for (int bus = 0; bus < getBusCount(false); ++bus)
+    {
+        if (getChannelCountOfBus(false, bus) <= 0)
+            continue;
+        text << (firstBus ? "" : ",") << pairName(bus * 2);
+        firstBus = false;
+    }
+
+    auto* editor = getActiveEditor();
+    text << "] window=" << (editor == nullptr ? "closed" : editor->isShowing() ? "open" : "hidden")
+         << " linkAudio=" << onOff(isLinkAudioEnabled())
+         << " linkSend=" << onOff(isLinkAudioSendEnabled())
+         << " linkReceive=" << onOff(isLinkAudioReceiveEnabled())
+         << " chords=" << onOff(isChordDetectionEnabled())
+         << " limiter=" << onOff(dspLimiterEnabled.load())
+         << " softClip=" << onOff(softLimiterEnabled.load())
+         << " monitor=" << onOff(localMonitorEnabled.load())
+         << " transmit=" << onOff(isTransmittingLocal())
+         << " localChannels=" << numLocalChannels.load()
+         << " syncMode=" << (int) getSyncMode()
+         << " samplePads=" << onOff(isSamplePadsFeatureEnabled())
+         << " autoTune=" << onOff(autoTuneEnabled.load())
+         << " videoSync=" << onOff(vdoVideoSyncEnabled.load())
+         << " recording=" << onOff(sessionRecorder.isRecording());
+    audioDiagnostics.setContext(text);
+}
+#endif
+
 void NinjamVst3AudioProcessor::timerCallback()
 {
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+    const AudioBlockDiagnostics::TimerScope diagnosticsTimer(audioDiagnostics);
+    updateAudioDiagnosticsContext();
+#endif
     processPendingMediaItems();
     vst3PluginRack.collectRetired();
     setLatencySamples(reportedOutputLatencySamples);

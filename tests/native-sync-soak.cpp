@@ -428,8 +428,11 @@ constexpr int blockSize = 480;
 
 struct Client
 {
-    explicit Client(juce::String clientName) : name(std::move(clientName))
+    explicit Client(juce::String clientName, int outputPairs = 0) : name(std::move(clientName))
     {
+        for (int bus = 1; bus < outputPairs; ++bus)
+            if (auto* output = processor.getBus(false, bus))
+                output->enable(true);
         processor.setChordDetectionEnabled(false);
         processor.setSamplePadsFeatureEnabled(false);
         processor.setAutoTuneEnabled(false);
@@ -518,7 +521,10 @@ struct Client
                 }
                 if (firstBlock)
                     std::cout << "phase: " << name << " first audio-thread processBlock" << std::endl;
+                const auto blockStartTicks = juce::Time::getHighResolutionTicks();
                 processor.processBlock(audio, midi);
+                if (blockObserver)
+                    blockObserver(juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - blockStartTicks) * 1.0e6, audio);
                 if (captureLiveProbe)
                     outputCapture.write(reinterpret_cast<const char*>(audio.getReadPointer(0)), blockSize * sizeof(float));
                 if (firstBlock)
@@ -553,6 +559,8 @@ struct Client
     bool captureLiveProbe = false;
     bool referenceTone = false;
     bool sharedChannelTone = false;
+    // Set before startAudio(); called on the audio thread with the block's cost in microseconds.
+    std::function<void(double, const juce::AudioBuffer<float>&)> blockObserver;
 };
 
 struct RemoteObservation
@@ -690,6 +698,150 @@ double circularDistance(double lhs, double rhs, double modulus)
 {
     const double wrapped = positiveModulo(lhs - rhs, modulus);
     return juce::jmin(wrapped, modulus - wrapped);
+}
+
+// Times processBlock with the same remote user / metronome on each output pair.
+int measureMultiOutCpu(int serverPort, int outputPairs, int remoteChannels, bool chords, int soakMinutes)
+{
+    struct Scenario { const char* name; int userPair; int metronomePair; bool spread; bool softClip; };
+    static constexpr Scenario scenarios[] = {
+        { "user 1/2, click off",     0, -1, false, false },
+        { "user 3/4, click off",     1, -1, false, false },
+        { "user 5/6, click off",     2, -1, false, false },
+        { "user 1/2, click 1/2",     0,  0, false, false },
+        { "user 1/2, click 3/4",     0,  1, false, false },
+        { "user 1/2, click 5/6",     0,  2, false, false },
+        { "spread (3/4), click off", 1, -1, true,  false },
+        { "user 3/4, soft clip",     1, -1, false, true  },
+    };
+    constexpr int numScenarios = (int)std::size(scenarios);
+    struct Stats { std::vector<double> costs; std::array<float, 3> peaks {}; };
+    std::array<Stats, numScenarios> stats;
+    for (auto& entry : stats)
+        entry.costs.reserve(20000);
+    std::atomic<int> active { -1 };
+
+    const juce::String host = "127.0.0.1:" + juce::String(serverPort);
+    // The processor is far too big for the stack.
+    auto alphaOwner = std::make_unique<Client>("alpha");
+    auto bravoOwner = std::make_unique<Client>("bravo", outputPairs);
+    auto& alpha = *alphaOwner;
+    auto& bravo = *bravoOwner;
+    alpha.sharedChannelTone = true;
+    alpha.processor.setMetronomeMuted(true);
+    alpha.processor.setLocalChannelInput(0, 0);
+    alpha.processor.setLocalChannelGain(0, 1.0f);
+    alpha.processor.setTransmitLocal(true);
+    alpha.processor.setNumLocalChannels(remoteChannels);
+    for (int channel = 1; channel < remoteChannels; ++channel)
+        alpha.processor.setLocalChannelInput(channel, 0);
+    bravo.processor.setTransmitLocal(false);
+    bravo.processor.setChordDetectionEnabled(chords);
+    bravo.blockObserver = [&](double micros, const juce::AudioBuffer<float>& audio)
+    {
+        const int index = active.load();
+        if (index < 0)
+            return;
+        auto& entry = stats[(size_t)index];
+        if (entry.costs.size() < entry.costs.capacity())
+            entry.costs.push_back(micros);
+        for (int pair = 0; pair < 3 && pair * 2 < audio.getNumChannels(); ++pair)
+            entry.peaks[(size_t)pair] = juce::jmax(entry.peaks[(size_t)pair], audio.getMagnitude(pair * 2, 0, blockSize));
+    };
+    for (auto* client : { &alpha, &bravo })
+        client->processor.connectToServer(host, client->name, "testpass");
+    if (!waitForConnected({ &alpha, &bravo }, 10000))
+        return fail("multi-out clients did not connect");
+    alpha.startAudio();
+    bravo.startAudio();
+    pump({ &alpha, &bravo }, 6000);
+
+    int alphaIndex = -1;
+    for (int user = 0; user < bravo.processor.getClient().GetNumUsers(); ++user)
+        if (const char* userName = bravo.processor.getClient().GetUserState(user, nullptr, nullptr, nullptr))
+            if (juce::String::fromUTF8(userName).startsWithIgnoreCase("alpha"))
+                alphaIndex = user;
+    if (alphaIndex < 0)
+        return fail("bravo does not see alpha");
+
+    if (soakMinutes > 0)
+    {
+        // Looks for cost that builds up over a session: spread user and click both on 3/4.
+        bravo.processor.setSpreadOutputsEnabled(true);
+        bravo.processor.setMetronomeOutputChannel(2);
+        bravo.processor.setMetronomeVolume(0.5f);
+        bravo.processor.setMetronomeMuted(false);
+        for (int minute = 1; minute <= soakMinutes; ++minute)
+        {
+            double tickMax = 0.0;
+            active.store(0);
+            const auto minuteEnd = juce::Time::getMillisecondCounterHiRes() + 60000.0;
+            while (juce::Time::getMillisecondCounterHiRes() < minuteEnd)
+            {
+                alpha.tick();
+                const auto tickStart = juce::Time::getMillisecondCounterHiRes();
+                bravo.tick();
+                tickMax = juce::jmax(tickMax, juce::Time::getMillisecondCounterHiRes() - tickStart);
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(1);
+                juce::Thread::sleep(9);
+            }
+            active.store(-1);
+            pump({ &alpha, &bravo }, 50); // let the block in flight finish with the stats
+            auto& entry = stats[0];
+            std::sort(entry.costs.begin(), entry.costs.end());
+            const auto at = [&](double q) { return entry.costs.empty() ? 0.0 : entry.costs[(size_t)(q * (double)(entry.costs.size() - 1))]; };
+            std::cout << "minute " << minute << " interval=" << bravo.processor.getIntervalIndex()
+                      << " n=" << entry.costs.size() << " p50=" << at(0.5) << " p99=" << at(0.99)
+                      << " p99.9=" << at(0.999) << " max=" << at(1.0) << " us, over 1 ms="
+                      << std::count_if(entry.costs.begin(), entry.costs.end(), [](double cost) { return cost > 1000.0; })
+                      << ", timer max=" << tickMax << " ms, peak 1/2=" << entry.peaks[0] << " 3/4=" << entry.peaks[1] << std::endl;
+            entry.costs.clear();
+            entry.peaks = {};
+        }
+        bravo.stopAudio();
+        alpha.stopAudio();
+        return 0;
+    }
+
+    // Interleave the rounds so machine load drifts across every scenario alike.
+    for (int round = 0; round < 4; ++round)
+    {
+        for (int index = 0; index < numScenarios; ++index)
+        {
+            const auto& scenario = scenarios[index];
+            if (juce::jmax(scenario.userPair, scenario.metronomePair) >= outputPairs)
+                continue;
+            bravo.processor.setSpreadOutputsEnabled(scenario.spread);
+            if (!scenario.spread)
+                bravo.processor.setUserOutput(alphaIndex, scenario.userPair * 2);
+            bravo.processor.setMetronomeOutputChannel(juce::jmax(0, scenario.metronomePair) * 2);
+            bravo.processor.setMetronomeVolume(0.5f);
+            bravo.processor.setMetronomeMuted(scenario.metronomePair < 0);
+            bravo.processor.setSoftLimiterEnabled(scenario.softClip);
+            pump({ &alpha, &bravo }, 500);
+            active.store(index);
+            pump({ &alpha, &bravo }, 5000);
+            active.store(-1);
+            pump({ &alpha, &bravo }, 50);
+        }
+    }
+    bravo.stopAudio();
+    alpha.stopAudio();
+
+    std::cout << "block budget " << blockSize * 1.0e6 / sampleRate << " us; times in us" << std::endl;
+    for (int index = 0; index < numScenarios; ++index)
+    {
+        auto& entry = stats[(size_t)index];
+        if (entry.costs.empty())
+            continue;
+        std::sort(entry.costs.begin(), entry.costs.end());
+        const auto at = [&](double q) { return entry.costs.empty() ? 0.0 : entry.costs[(size_t)(q * (double)(entry.costs.size() - 1))]; };
+        std::cout << juce::String(scenarios[index].name).paddedRight(' ', 26)
+                  << " n=" << entry.costs.size() << " p50=" << at(0.5) << " p90=" << at(0.9)
+                  << " p99=" << at(0.99) << " p99.9=" << at(0.999) << " max=" << at(1.0)
+                  << " | peak 1/2=" << entry.peaks[0] << " 3/4=" << entry.peaks[1] << " 5/6=" << entry.peaks[2] << std::endl;
+    }
+    return 0;
 }
 
 // Two NJ+ clients and one plain NINJAM client on a server without side signals.
@@ -1082,6 +1234,25 @@ int main(int argc, char* argv[])
         server.kill();
         tempRoot.deleteRecursively();
         return sharedResult;
+    }
+
+    if (argc >= 3 && juce::String::fromUTF8(argv[2]) == "--multi-out-cpu")
+    {
+        int outputPairs = 16, remoteChannels = 1, soakMinutes = 0;
+        bool chords = false;
+        for (int arg = 3; arg < argc; ++arg)
+        {
+            const auto option = juce::String::fromUTF8(argv[arg]);
+            const int value = option.fromFirstOccurrenceOf("=", false, false).getIntValue();
+            if (option.startsWith("--output-pairs=")) outputPairs = juce::jlimit(1, 16, value);
+            else if (option.startsWith("--remote-channels=")) remoteChannels = juce::jlimit(1, 8, value);
+            else if (option.startsWith("--minutes=")) soakMinutes = juce::jlimit(1, 600, value);
+            else if (option == "--chords") chords = true;
+        }
+        const int cpuResult = measureMultiOutCpu(serverPort, outputPairs, remoteChannels, chords, soakMinutes);
+        server.kill();
+        tempRoot.deleteRecursively();
+        return cpuResult;
     }
 
     if (argc >= 5 && juce::String::fromUTF8(argv[2]) == "--reference-public")

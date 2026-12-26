@@ -23,6 +23,7 @@
 #include "SessionRecorder.h"
 #include "NtpClient.h"
 #include "Vst3PluginRack.h"
+#include "AudioBlockDiagnostics.h"
 
 #ifndef NINJAMPLUS_HAS_H264_DECODE
 #define NINJAMPLUS_HAS_H264_DECODE 0
@@ -784,6 +785,11 @@ private:
     void mixReceivedLinkAudioIntoBuffer(juce::AudioBuffer<float>& buffer, int numSamples);
     juce::String buildLinkAudioChannelKey(const juce::String& peerName, const juce::String& channelName) const;
     juce::String getLinkPeerName() const;
+#if NINJAMPLUS_AUDIO_DIAGNOSTICS
+    AudioBlockDiagnostics audioDiagnostics;
+    double lastDiagnosticsContextMs = 0.0;
+    void updateAudioDiagnosticsContext();
+#endif
     NJClient ninjamClient;
     juce::CriticalSection ninjamClientLock;
     // Serialises destructive NJClient lifecycle operations with AudioProc without

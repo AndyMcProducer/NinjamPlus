@@ -132,6 +132,7 @@ include("${abletonlink_SOURCE_DIR}/AbletonLinkConfig.cmake")
 set(NINJAM_PLUGIN_FORMATS VST3 Standalone)
 
 option(NINJAMPLUS_BUILD_INTEGRATION_TESTS "Build the native two-client NINJAM/VDO sync soak test" OFF)
+option(NINJAMPLUS_AUDIO_DIAGNOSTICS "Test builds only: log audio block timings to Documents/NINJAMplus Logs" OFF)
 
 if (APPLE)
     list(APPEND NINJAM_PLUGIN_FORMATS AU)
@@ -186,6 +187,7 @@ target_sources(NINJAM_VST3 PRIVATE
     Source/SolititoChordModel.h
     Source/StandaloneApp.cpp
     Source/StartupTiming.h
+    Source/AudioBlockDiagnostics.h
     Source/ZapVideoCodec.cpp
     Source/ZapVideoCodec.h
     Source/AutoTune.h
@@ -402,6 +404,7 @@ target_compile_definitions(NINJAM_VST3 PRIVATE
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_PLUGINHOST_VST3=1
     $<$<BOOL:${NINJAMPLUS_BUILD_INTEGRATION_TESTS}>:NINJAMPLUS_ENABLE_INTEGRATION_TESTS=1>
+    $<$<BOOL:${NINJAMPLUS_AUDIO_DIAGNOSTICS}>:NINJAMPLUS_AUDIO_DIAGNOSTICS=1>
     $<$<BOOL:${WIN32}>:JUCE_ASIO=1>
 )
 
@@ -437,6 +440,7 @@ if (NINJAMPLUS_BUILD_INTEGRATION_TESTS)
         $<$<BOOL:${WIN32}>:${asiosdk_SOURCE_DIR}/host>)
     target_compile_definitions(NINJAMplus_SyncSoakTest PRIVATE
         NINJAMPLUS_ENABLE_INTEGRATION_TESTS=1
+        $<$<BOOL:${NINJAMPLUS_AUDIO_DIAGNOSTICS}>:NINJAMPLUS_AUDIO_DIAGNOSTICS=1>
         JUCE_MODAL_LOOPS_PERMITTED=1
         JUCE_WEB_BROWSER=0
         JUCE_USE_CAMERA=1
