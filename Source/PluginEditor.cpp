@@ -11050,7 +11050,7 @@ void NinjamVst3AudioProcessorEditor::rescanThemeList(const juce::String& preferT
             if (textureFiles[i].getFileName() == preferTextureName) { selectIdx = i; break; }
     if (selectIdx < 0)
         for (int i = 0; i < textureFiles.size(); ++i)
-            if (textureFiles[i].getFileName() == "Brushed Metal 1") { selectIdx = i; break; }
+            if (textureFiles[i].getFileName() == "Amber") { selectIdx = i; break; }
     if (selectIdx < 0 && backgroundSelector.getNumItems() > 0)
         selectIdx = 0;
 
