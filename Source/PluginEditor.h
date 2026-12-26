@@ -30,6 +30,8 @@ public:
         repaint();
     }
 
+    void setTint(float newAlpha) { tintAlpha = newAlpha; }
+
     void setFallbackColour(juce::Colour newColour)
     {
         fallbackColour = newColour;
@@ -43,11 +45,15 @@ public:
             g.drawImageWithin(image, 0, 0, getWidth(), getHeight(), juce::RectanglePlacement::fillDestination);
         else
             g.fillAll(fallbackColour);
+
+        if (tintAlpha > 0.0f)
+            g.fillAll(juce::Colours::black.withAlpha(tintAlpha));
     }
 
 private:
     juce::Image image;
     juce::Colour fallbackColour { juce::Colour(0xff222222) };
+    float tintAlpha = 0.0f;
 };
 
 class IntervalDisplayComponent : public juce::Component
@@ -828,11 +834,7 @@ private:
     bool clipPulsing = false;
     bool isHorizontalLayout = false; // Default List view (strip is horizontal)
 
-    // +6 dB clip protection: auto-reduce to -10 dB when source peaks at +6 dB,
-    // flash red until source drops back below 0 dB, then restore user's volume.
-    bool clipProtectionActive = false;
-    float clipProtectionDesiredVolume = 1.0f;
-    double clipProtectionEnteredMs = 0.0;
+    double lastTooltipMs = 0.0;
 
     // Multi-channel remote support
     static constexpr int kMaxRemoteCh = 8;
@@ -1623,6 +1625,7 @@ public:
 
     void setAbletonHostedMode(bool hosted, int currentPreset, std::function<void(int)> onPresetChanged);
     void setBackgroundImage(juce::Image img);
+    int getPreferredContentWidth() const;
     void setPoppedOut(bool poppedOut);
     bool isPoppedOut() const { return poppedOut; }
 
@@ -2791,6 +2794,7 @@ public:
     // isVideoBgEnabled supplies its tick.
     std::function<void()> onVideoBgToggled;
     std::function<bool()> isVideoBgEnabled;
+    bool showVideoBgEntry = true;
 
     void showPopup() override;
 };
@@ -2884,6 +2888,34 @@ public:
 private:
     NinjamVst3AudioProcessor& audioProcessor;
     IntervalDisplayComponent intervalDisplay;
+
+    // --- Declutter GUI ---
+    LeftClickOnlyTextButton hideCrapButton { "Hide the crap" };
+    LeftClickOnlyTextButton bpiPopoutButton { "BPI" };
+    juce::StringArray hiddenItemIds { "servers", "login", "anonymous", "record", "skin", "options", "about", "monitor",
+                                      "quality", "midirelay", "spread", "layout", "autolevel", "fx", "sampler", "video",
+                                      "videobg", "voice", "inputs", "revdel", "master", "sync", "metronome", "clock", "hostbpm" };
+    bool restoreChatPopout = false, restoreMixerPopout = false, restoreBpiPopout = false, popoutsRestored = false;
+    juce::String chatPopoutBounds, mixerPopoutBounds, bpiPopoutBounds;
+    juce::Time lastHideMenuEventTime;
+    bool isItemHidden(const char* id) const;
+    std::vector<juce::Component*> componentsForItem(const juce::String& id);
+    juce::String itemIdForComponent(juce::Component* component);
+    void setItemChosen(const juce::String& id, bool chosen);
+    void showHideListMenu();
+    void restorePopouts();
+    void rememberPopoutLayout();
+    std::unique_ptr<juce::DocumentWindow> bpiWindow;
+    EditorBackgroundComponent mixerBackground;
+    juce::Image mixerImage;
+    bool mixerImageFromFile = false;
+    void relayoutNow();
+    void setCrapHidden(bool hidden);
+    void collapseHiddenControls();
+    void enforceHiddenFeaturesOff();
+    void bpiPopoutClicked();
+    void openBpiWindow();
+    void resizeMixerPopoutToContent();
     juce::TooltipWindow tooltipWindow{ this, 600 };
     
     // UI components

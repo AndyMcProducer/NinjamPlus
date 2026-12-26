@@ -162,6 +162,9 @@ public:
 
     // Chat
     juce::StringArray getChatMessages();
+    void addSystemChatMessage(const juce::String& message);
+    void setUserChatHidden(const juce::String& userName, bool shouldHide);
+    bool isUserChatHidden(const juce::String& userName) const;
     void setLocalChatColourKey(const juce::String& colourKey);
     juce::String getLocalChatColourKey() const;
     juce::String getChatColourKeyForSender(const juce::String& sender) const;
@@ -206,6 +209,7 @@ public:
     void setUserOutput(int userIndex, int outputChannelIndex);
     bool setUserOutputToLinkAudio(int userIndex);
     void setUserLevel(int userIndex, float volume, float pan, bool isMuted, bool isSolo);
+    bool isAutoMuted(const juce::String& userName) const;
     void setUserVolume(int userIndex, float volume);
     float getUserPeak(int userIndex, int channelIndex); // 0=L, 1=R
     float getUserSourcePeak(int userIndex, int channelIndex); // pre-volume source peak, 0=L, 1=R
@@ -810,6 +814,7 @@ private:
     juce::CriticalSection chatLock;
     juce::StringArray chatHistory;
     juce::StringArray chatSenders;  // parallel: "me", username, or "" for system
+    juce::StringArray hiddenChatUsers; // normalised nicks, guarded by chatLock
     std::atomic<int> chatRevision { 0 };
     mutable juce::CriticalSection chatStyleLock;
     juce::String localChatColourKey { "aurora" };
@@ -1139,6 +1144,9 @@ private:
     // Mute choices belong to a remote person, not their transient NINJAM roster index.
     // Entries survive roster removal so a rejoining person retains their setting.
     std::map<juce::String, bool> userMuteByName;
+    void autoMuteLoudUsers(); // message thread only
+    juce::StringArray autoMutedUsers;
+    double lastUserVolumeChangeMs = 0.0;
     std::map<int, juce::String> remoteUserNameByIndex;
 
     std::atomic<SyncMode> syncMode { SyncMode::off };
@@ -1613,7 +1621,6 @@ private:
     juce::String midiRelayInputDeviceId;
     juce::String samplePadsMidiInputDeviceId;
 
-    void addSystemChatMessage(const juce::String& message);
     void noteTranslationFailure(const juce::String& reason);
     void clearTranslationFailureState();
     juce::String translateText(const juce::String& text);

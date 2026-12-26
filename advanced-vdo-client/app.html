@@ -374,7 +374,7 @@
         }
 
         function cameraLabelBufferMode(label) {
-            const raw = String(label || '').toLowerCase();
+            const raw = String(label || '').replace(/\s*\[cam [^\]]*\]/ig, '').toLowerCase();
             return /\[(rt|realtime|real-time)\]/.test(raw) || /(^|[\s_-])(rt|realtime|real-time)($|[\s_-])/.test(raw)
                 ? 'realtime'
                 : 'sync';
@@ -934,7 +934,8 @@
         function resolveUserKeyFromLabel(label) {
             vdoState.lastResolveSource = '';
             vdoState.lastResolveDiagnostic = '';
-            const normalizedLabel = normalizeUserId(label);
+            // Extra cameras are labelled "name [cam xyz]" and follow "name".
+            const normalizedLabel = normalizeUserId(String(label || '').replace(/\s*\[cam [^\]]*\]/ig, ''));
             if (!normalizedLabel || isServerBotUserId(normalizedLabel)) {
                 return '';
             }
@@ -1526,8 +1527,15 @@
             return !!ninjamSync.remoteVoiceChatMode[userKey];
         }
 
+        // In the OBS scene your own cameras (including extra and 2nd computer
+        // ones) are never held back. Everyone else keeps the synced buffer.
+        function isOwnUserKey(userKey) {
+            const own = normalizeUserId(localVdoSyncUserId().replace(/\s*\[[^\]]*\]/g, ''));
+            return !!own && normalizeUserId(userKey) === own;
+        }
+
         function getDesiredBufferMs(userKey) {
-            if (isRealtimePeerMode(userKey)) {
+            if ((appState.obsMode && isOwnUserKey(userKey)) || isRealtimePeerMode(userKey)) {
                 return minimumBufferMs;
             }
             const baseBuffer = ninjamSync.remoteBuffers[userKey];
@@ -1993,8 +2001,30 @@
             params.set('autostart', '1');
             params.set('playsinline', '1');
             params.set('cleanoutput', '1');
+            params.set('cover', '1'); // fill the tile, cropping edges instead of leaving bars
             applyVdoTransportOverrideParams(params);
             return vdoIframeBaseUrl() + '?' + params.toString();
+        }
+
+        // Fill the whole scene: 4 cameras give 2x2, and a short last row stretches.
+        function layoutObsGrid() {
+            const tiles = obsGrid.children;
+            const count = tiles.length;
+            if (!count) return;
+            let columns = Math.ceil(Math.sqrt(count));
+            if (appState.obsSlot > 0 || appState.obsLayout === 'rows') columns = 1;
+            else if (appState.obsLayout === 'columns') columns = count;
+            const rows = Math.ceil(count / columns);
+            // Split each column into sub-columns so any last row divides evenly.
+            const lastCount = count - (rows - 1) * columns;
+            const units = columns * lastCount;
+            obsGrid.style.gridAutoFlow = 'row';
+            obsGrid.style.gridTemplateColumns = 'repeat(' + units + ', minmax(0, 1fr))';
+            obsGrid.style.gridTemplateRows = 'repeat(' + rows + ', minmax(0, 1fr))';
+            for (let i = 0; i < count; i++) {
+                const span = i < (rows - 1) * columns ? lastCount : columns;
+                tiles[i].style.gridColumn = 'span ' + span;
+            }
         }
 
         function renderObsGrid() {
@@ -2067,6 +2097,7 @@
                 }
                 delete vdoState.obsTilesByUser[key];
             }
+            layoutObsGrid();
         }
 
         function getBeatCounterState() {
@@ -2757,6 +2788,16 @@
             applyVdoTransportOverrideParams(iframeParams);
             return vdoIframeBaseUrl() + '?' + iframeParams.toString();
         }
+
+        // Used by the header's "Copy camera link" button, so a second computer
+        // joins with the same room, name and video settings as the built-in camera.
+        window.buildCameraLink = function (cameraName, pushId) {
+            const url = new URL(buildIframeUrl());
+            url.searchParams.set('label', localVdoLabel() + ' [cam ' + cameraName + ']');
+            // Each camera needs its own VDO.Ninja stream ID.
+            url.searchParams.set('push', pushId);
+            return url.toString();
+        };
 
         function handleVdoMessage(data) {
             if (!data || typeof data !== 'object') {

@@ -98,7 +98,8 @@ public:
                          std::function<juce::String()> zapBrowserCameraStateIn,
                          std::function<juce::String()> zapBrowserCameraDisableIn,
                          std::function<bool(const juce::MemoryBlock&, const juce::String&, const juce::String&, bool, double, double, int, int)> zapBrowserFrameConsumerIn,
-                         std::function<bool(const juce::String&)> vdoPeerSyncConsumerIn)
+                         std::function<bool(const juce::String&)> vdoPeerSyncConsumerIn,
+                         bool lanViewOnlyIn = false)
         : juce::Thread("NINJAMVideoHelperServer"),
           intervalPayloadProvider(std::move(intervalPayloadProviderIn)),
           zapFrameListProvider(std::move(zapFrameListProviderIn)),
@@ -107,7 +108,8 @@ public:
           zapBrowserCameraState(std::move(zapBrowserCameraStateIn)),
           zapBrowserCameraDisable(std::move(zapBrowserCameraDisableIn)),
           zapBrowserFrameConsumer(std::move(zapBrowserFrameConsumerIn)),
-          vdoPeerSyncConsumer(std::move(vdoPeerSyncConsumerIn))
+          vdoPeerSyncConsumer(std::move(vdoPeerSyncConsumerIn)),
+          lanViewOnly(lanViewOnlyIn)
     {
         reloadStaticContent();
     }
@@ -131,7 +133,7 @@ public:
         for (int port = firstPort; port <= lastPort; ++port)
         {
             auto candidate = std::make_unique<juce::StreamingSocket>();
-            if (!candidate->createListener(port, "127.0.0.1"))
+            if (!candidate->createListener(port, lanViewOnly ? juce::String() : juce::String("127.0.0.1")))
                 continue;
 
             listener = std::move(candidate);
@@ -152,6 +154,10 @@ public:
             listener->close();
         stopThread(500);
         clientThreadPool.removeAllJobs(true, 1000);
+        {
+            const juce::ScopedLock lock(lanServerLock);
+            lanServer.reset();
+        }
         listener.reset();
         listenPort.store(0);
     }
@@ -186,6 +192,37 @@ private:
     std::function<juce::String()> zapBrowserCameraDisable;
     std::function<bool(const juce::MemoryBlock&, const juce::String&, const juce::String&, bool, double, double, int, int)> zapBrowserFrameConsumer;
     std::function<bool(const juce::String&)> vdoPeerSyncConsumer;
+    // Second, view-only server for another computer on the same network.
+    const bool lanViewOnly = false;
+    juce::CriticalSection lanServerLock;
+    std::unique_ptr<LocalVideoHttpServer> lanServer;
+
+    static juce::String findLanAddress()
+    {
+        const auto addresses = juce::IPAddress::getAllAddresses(false);
+        for (const char* prefix : { "192.168.", "10.", "172." })
+            for (const auto& address : addresses)
+                if (address.toString().startsWith(prefix))
+                    return address.toString();
+        return {};
+    }
+
+    // Started on the first request. Returns "http://address:port", or nothing.
+    juce::String startLanView()
+    {
+        const juce::ScopedLock lock(lanServerLock);
+        if (lanServer == nullptr)
+        {
+            auto server = std::make_unique<LocalVideoHttpServer>(intervalPayloadProvider,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+            if (!server->start(8200, 8219))
+                return {};
+            lanServer = std::move(server);
+        }
+        const auto address = findLanAddress();
+        return address.isEmpty() ? juce::String() : "http://" + address + ":" + juce::String(lanServer->getPort());
+    }
+
     std::unique_ptr<juce::StreamingSocket> listener;
     std::atomic<int> listenPort { 0 };
     juce::String helperIndexHtml;
@@ -1983,6 +2020,35 @@ setInterval(refresh,33);
         const juce::String path = requestTarget.upToFirstOccurrenceOf("?", false, false).trim();
         const bool isHead = (method == "HEAD");
 
+        // Other computers may only read what the video view needs.
+        if (lanViewOnly)
+        {
+            const bool allowedPath = path == "/app" || path == "/intervals" || path == "/icon.png"
+                || path == "/PoweredByVDONinja.png" || path == "/masks/cloud.png";
+            if (!allowedPath || !(method == "GET" || isHead))
+            {
+                HttpResponse response;
+                response.statusCode = 403;
+                response.statusText = "Forbidden";
+                return response;
+            }
+        }
+
+        if (path == "/lan-view-link")
+        {
+            HttpResponse response;
+            response.contentType = "text/plain; charset=utf-8";
+            response.noStore = true;
+            if (method != "POST" || getQueryParam(requestTarget, "token") != helperRequestToken)
+            {
+                response.statusCode = 403;
+                response.statusText = "Forbidden";
+                return response;
+            }
+            response.body = makeUtf8Body(startLanView());
+            return response;
+        }
+
         if (path.isEmpty() || path == "/" || path == "/buffer-room" || path == "/sync-buffer-room" || path == "/index.html")
         {
             HttpResponse response;
@@ -2327,6 +2393,7 @@ setInterval(refresh,33);
         helperAppHtml = juce::String::fromUTF8(reinterpret_cast<const char*>(ninjamplus::embedded::vdoAppHtml),
                                               (int) ninjamplus::embedded::vdoAppHtmlSize);
         helperAppHtml = helperAppHtml.replace("__NINJAM_HELPER_TOKEN__", helperRequestToken);
+        helperIndexHtml = helperIndexHtml.replace("__NINJAM_HELPER_TOKEN__", helperRequestToken);
 
         auto loadEmbeddedPng = [](juce::MemoryBlock& destination, const unsigned char* data, std::size_t size)
         {
@@ -11637,6 +11704,37 @@ juce::StringArray NinjamVst3AudioProcessor::getChatMessages()
     return chatHistory;
 }
 
+void NinjamVst3AudioProcessor::setUserChatHidden(const juce::String& userName, bool shouldHide)
+{
+    const juce::String key = normaliseChatTargetNick(userName);
+    if (key.isEmpty())
+        return;
+
+    const juce::ScopedLock lock(chatLock);
+    if (!shouldHide)
+    {
+        hiddenChatUsers.removeString(key);
+        return;
+    }
+
+    hiddenChatUsers.addIfNotAlreadyThere(key);
+    for (int i = juce::jmin(chatHistory.size(), chatSenders.size()); --i >= 0;)
+    {
+        if (normaliseChatTargetNick(chatSenders[i]) == key)
+        {
+            chatHistory.remove(i);
+            chatSenders.remove(i);
+        }
+    }
+    chatRevision.fetch_add(1);
+}
+
+bool NinjamVst3AudioProcessor::isUserChatHidden(const juce::String& userName) const
+{
+    const juce::ScopedLock lock(chatLock);
+    return hiddenChatUsers.contains(normaliseChatTargetNick(userName));
+}
+
 void NinjamVst3AudioProcessor::setLocalChatColourKey(const juce::String& colourKey)
 {
     const juce::String normalised = normaliseChatColourKey(colourKey);
@@ -12506,6 +12604,10 @@ void NinjamVst3AudioProcessor::setUserLevel(int userIndex, float volume, float p
         remoteOpusUserSolo[(size_t)userIndex].store(isSolo, std::memory_order_relaxed);
     }
 
+    const auto previous = userBaseVolume.find(userIndex);
+    if (previous == userBaseVolume.end() || previous->second != volume)
+        lastUserVolumeChangeMs = juce::Time::getMillisecondCounterHiRes();
+
     userBaseVolume[userIndex] = volume;
     if (userIndex >= 0 && userIndex < numUsers)
     {
@@ -12521,6 +12623,8 @@ void NinjamVst3AudioProcessor::setUserLevel(int userIndex, float volume, float p
                 shortName = fullName;
             userVolumeByName[shortName] = volume;
             userMuteByName[shortName] = isMuted;
+            if (!isMuted)
+                autoMutedUsers.removeString(shortName);
         }
     }
     userPanOverrides[userIndex] = pan;
@@ -12528,6 +12632,40 @@ void NinjamVst3AudioProcessor::setUserLevel(int userIndex, float volume, float p
     {
         if (!isNinjamRemoteChannelVideoOnly(userIndex, i))
             ninjamClient.SetUserChannelState(userIndex, i, false, false, true, volume, true, pan, true, isMuted, true, isSolo);
+    }
+}
+
+bool NinjamVst3AudioProcessor::isAutoMuted(const juce::String& userName) const
+{
+    return autoMutedUsers.contains(userName.upToFirstOccurrenceOf("@", false, false));
+}
+
+// Mutes a remote user whose pre-fader level reaches +12 dB, until M is pressed.
+// NINJAM soft-clips received audio (softclip_to_minus2db in njclient.cpp), so a
+// +12 dB input (3.981 linear) arrives as about 0.8232.
+void NinjamVst3AudioProcessor::autoMuteLoudUsers()
+{
+    constexpr float kTrigger = 0.8232f;
+    // Legacy peaks lag a fader move, so wait before trusting them again.
+    if (juce::Time::getMillisecondCounterHiRes() - lastUserVolumeChangeMs < 1500.0)
+        return;
+
+    const int numUsers = ninjamClient.GetNumUsers();
+    for (int i = 0; i < numUsers; ++i)
+    {
+        if (juce::jmax(getUserSourcePeak(i, 0), getUserSourcePeak(i, 1)) < kTrigger)
+            continue;
+
+        for (const auto& user : getConnectedUsers())
+        {
+            if (user.index != i || user.isMuted)
+                continue;
+
+            const auto name = user.name.upToFirstOccurrenceOf("@", false, false);
+            setUserLevel(i, user.volume, user.pan, true, user.isSolo);
+            autoMutedUsers.addIfNotAlreadyThere(name);
+            addSystemChatMessage("Muted " + name + ": audio reached +12 dB. Press M to unmute.");
+        }
     }
 }
 
@@ -12592,14 +12730,19 @@ float NinjamVst3AudioProcessor::getUserSourcePeak(int userIndex, int channelInde
             : remoteOpusSourcePeakR[(size_t)userIndex].load(std::memory_order_relaxed);
     }
 
-    // For non-Opus (legacy NINJAM) users, the NJClient channel peak is already pre-volume.
+    // For non-Opus (legacy NINJAM) users the NJClient peak includes the fader,
+    // so divide it out. The soft clipper caps real input at about 0.825; higher
+    // results are stale meter values and are ignored.
     float maxPeak = 0.0f;
     for (int i = 0; i < 32; ++i)
     {
         if (isNinjamRemoteChannelVideoOnly(userIndex, i))
             continue;
-        float p = ninjamClient.GetUserChannelPeak(userIndex, i, channelIndex);
-        if (p > maxPeak) maxPeak = p;
+        float volume = 0.0f;
+        if (ninjamClient.GetUserChannelState(userIndex, i, nullptr, &volume) == nullptr || volume < 0.05f)
+            continue;
+        float p = ninjamClient.GetUserChannelPeak(userIndex, i, channelIndex) / volume;
+        if (p > maxPeak && p <= 0.825f) maxPeak = p;
     }
     return maxPeak;
 }
@@ -19013,6 +19156,9 @@ void NinjamVst3AudioProcessor::processSyncSignal(const juce::String& sender, con
         if (senderLabel.isEmpty())
             senderLabel = senderKey;
 
+        if (isUserChatHidden(senderLabel))
+            return;
+
         {
             juce::ScopedLock lock(chatLock);
             chatHistory.add(makeRichChatLine(senderLabel, kind, url.trim()));
@@ -19980,6 +20126,9 @@ void NinjamVst3AudioProcessor::ChatMessage_Callback(void* userData, NJClient* in
             for (int i=1; i<nparms; ++i)
                 if (parms[i]) line += " " + paramUtf8(parms[i]);
         }
+        // Checked after the hidden sync messages above, so those keep working.
+        if (lineSender.isNotEmpty() && self->isUserChatHidden(lineSender))
+            return;
         {
             const juce::String stored = line;
             // Defer chat history insertion to the message thread to avoid chatLock
@@ -21204,10 +21353,12 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
             int numLocal = juce::jmin(numLocalChannels.load(), maxLocalChannels);
             for (int ch = 0; ch < numLocal; ++ch)
             {
-                const int outLeft = ch * 2;
-                const int outRight = outLeft + 1;
                 if (outChans <= 0)
                     break;
+                // In a DAW the main bus is stereo only, so a channel without its own
+                // output pair is heard on 1/2 instead of being dropped.
+                const int outLeft = ch * 2 < outChans ? ch * 2 : 0;
+                const int outRight = outLeft + 1;
                 if (ch == 0 && vst3RackActiveThisBlock)
                 {
                     const auto& rackOutput = vst3PluginRack.getOutputBuffer();
@@ -23723,6 +23874,7 @@ void NinjamVst3AudioProcessor::processPendingIntervalSyncMarkers(int localMarker
 void NinjamVst3AudioProcessor::timerCallback()
 {
     processPendingMediaItems();
+    autoMuteLoudUsers();
     vst3PluginRack.collectRetired();
     setLatencySamples(reportedOutputLatencySamples);
 
