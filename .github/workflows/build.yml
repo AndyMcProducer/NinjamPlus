@@ -328,7 +328,7 @@ jobs:
 
   mac:
     name: macOS (Standalone, AU, VST3)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v5
