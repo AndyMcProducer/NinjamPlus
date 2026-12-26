@@ -21353,10 +21353,12 @@ void NinjamVst3AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
             int numLocal = juce::jmin(numLocalChannels.load(), maxLocalChannels);
             for (int ch = 0; ch < numLocal; ++ch)
             {
-                const int outLeft = ch * 2;
-                const int outRight = outLeft + 1;
                 if (outChans <= 0)
                     break;
+                // In a DAW the main bus is stereo only, so a channel without its own
+                // output pair is heard on 1/2 instead of being dropped.
+                const int outLeft = ch * 2 < outChans ? ch * 2 : 0;
+                const int outRight = outLeft + 1;
                 if (ch == 0 && vst3RackActiveThisBlock)
                 {
                     const auto& rackOutput = vst3PluginRack.getOutputBuffer();
