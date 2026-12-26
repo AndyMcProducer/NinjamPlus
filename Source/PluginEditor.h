@@ -834,11 +834,7 @@ private:
     bool clipPulsing = false;
     bool isHorizontalLayout = false; // Default List view (strip is horizontal)
 
-    // +6 dB clip protection: auto-reduce to -10 dB when source peaks at +6 dB,
-    // flash red until source drops back below 0 dB, then restore user's volume.
-    bool clipProtectionActive = false;
-    float clipProtectionDesiredVolume = 1.0f;
-    double clipProtectionEnteredMs = 0.0;
+    double lastVolumeChangeMs = 0.0;
 
     // Multi-channel remote support
     static constexpr int kMaxRemoteCh = 8;

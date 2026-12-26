@@ -162,6 +162,9 @@ public:
 
     // Chat
     juce::StringArray getChatMessages();
+    void addSystemChatMessage(const juce::String& message);
+    void setUserChatHidden(const juce::String& userName, bool shouldHide);
+    bool isUserChatHidden(const juce::String& userName) const;
     void setLocalChatColourKey(const juce::String& colourKey);
     juce::String getLocalChatColourKey() const;
     juce::String getChatColourKeyForSender(const juce::String& sender) const;
@@ -810,6 +813,7 @@ private:
     juce::CriticalSection chatLock;
     juce::StringArray chatHistory;
     juce::StringArray chatSenders;  // parallel: "me", username, or "" for system
+    juce::StringArray hiddenChatUsers; // normalised nicks, guarded by chatLock
     std::atomic<int> chatRevision { 0 };
     mutable juce::CriticalSection chatStyleLock;
     juce::String localChatColourKey { "aurora" };
@@ -1613,7 +1617,6 @@ private:
     juce::String midiRelayInputDeviceId;
     juce::String samplePadsMidiInputDeviceId;
 
-    void addSystemChatMessage(const juce::String& message);
     void noteTranslationFailure(const juce::String& reason);
     void clearTranslationFailureState();
     juce::String translateText(const juce::String& text);

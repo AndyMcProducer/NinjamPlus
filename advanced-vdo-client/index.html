@@ -390,6 +390,7 @@
                 </select>
             </label>
             <button id="obsBtn">Copy OBS Link</button>
+            <button id="directorBtn" type="button" title="Open the VDO.Ninja director page for this room in a new tab">Director</button>
         </div>
         <div class="camera-tools">
             <label class="obs-control" for="vdoCameraCodec">Codec
@@ -751,6 +752,10 @@
                 openDirectorRoom.focus();
             }
         }
+
+        document.getElementById('directorBtn').addEventListener('click', function () {
+            window.open(buildDirectorRoomUrl(), '_blank', 'noopener');
+        });
 
         if (vdoCredit && vdoCreditMenu && openDirectorRoom) {
             vdoCredit.addEventListener('contextmenu', function (event) {

@@ -16351,6 +16351,7 @@ UserChannelStrip::UserChannelStrip(NinjamVst3AudioProcessor& p, int userIdx)
     addAndMakeVisible(nameLabel);
     nameLabel.setJustificationType(juce::Justification::centred);
     nameLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    nameLabel.setInterceptsMouseClicks(false, false); // let the strip handle right-click
 
     addAndMakeVisible(volumeSlider);
     volumeSlider.setSliderStyle(juce::Slider::LinearVertical);
@@ -16807,9 +16808,6 @@ void UserChannelStrip::updateInfo(const NinjamVst3AudioProcessor::UserInfo& info
         currentPeakR = 0.0f;
         clipStartMs = 0.0;
         clipPulsing = false;
-        clipProtectionActive = false;
-        clipProtectionDesiredVolume = 1.0f;
-        clipProtectionEnteredMs = 0.0;
         chordToggleArmed = false;
         isExpanded = false;
         expandButton.setButtonText(isHorizontalLayout ? ">" : "v");
@@ -16830,10 +16828,7 @@ void UserChannelStrip::updateInfo(const NinjamVst3AudioProcessor::UserInfo& info
 
     if (!volumeSlider.isMouseOverOrDragging())
     {
-        // While clip protection is active, keep the slider at the -10 dB safety value.
-        const double targetVolume = clipProtectionActive
-            ? 0.316f
-            : juce::jmin(info.volume, 2.0f);
+        const double targetVolume = juce::jmin(info.volume, 2.0f);
         if (std::abs(volumeSlider.getValue() - targetVolume) > 0.001)
             volumeSlider.setValue(targetVolume, juce::dontSendNotification);
     }
@@ -16930,10 +16925,33 @@ void UserChannelStrip::setClipEnabled(bool enabled)
 
 void UserChannelStrip::timerCallback()
 {
+    // Mute a remote user whose pre-fader level reaches +6 dB. The mute stays on
+    // until the listener presses M again. Runs before the visibility checks so it
+    // also works while the strip is hidden or UI work is deferred.
+    // NINJAM soft-clips received audio (softclip_to_minus2db in njclient.cpp),
+    // so a +6 dB input (1.995 linear) arrives here as about 0.7895.
+    constexpr float kLoudMuteTriggerLin = 0.7895f;
+    // Meter values lag a fader move, so wait before trusting them again.
+    if (!muteButton.getToggleState()
+        && juce::Time::getMillisecondCounterHiRes() - lastVolumeChangeMs > 1500.0
+        && juce::jmax(processor.getUserSourcePeak(userIndex, 0),
+                      processor.getUserSourcePeak(userIndex, 1)) >= kLoudMuteTriggerLin)
+    {
+        muteButton.setToggleState(true, juce::dontSendNotification);
+        muteChanged();
+        processor.addSystemChatMessage("Muted " + userInfo.name + ": audio reached +6 dB. Press M to unmute.");
+        repaint();
+    }
+
     if (!isShowing())
         return;
 
     refreshOutputSelectorItems();
+
+    // Grey name = chat from this user is hidden.
+    const auto nameColour = processor.isUserChatHidden(userInfo.name) ? juce::Colours::grey : juce::Colours::white;
+    if (nameLabel.findColour(juce::Label::textColourId) != nameColour)
+        nameLabel.setColour(juce::Label::textColourId, nameColour);
 
     for (auto* c = getParentComponent(); c != nullptr; c = c->getParentComponent())
         if (auto* editor = dynamic_cast<NinjamVst3AudioProcessorEditor*>(c))
@@ -16984,50 +17002,13 @@ void UserChannelStrip::timerCallback()
 
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
 
-    // ---- +6 dB clip protection ----
-    // When the pre-volume source peak hits +6 dB (~2.0 linear), auto-reduce the
-    // user's volume to -10 dB (~0.316 linear) and flash red.  When the source
-    // peak drops back below 0 dB (1.0 linear), restore the user's original volume.
-    constexpr float kClipProtectionTriggerDb = 6.0f;   // +6 dB
-    constexpr float kClipProtectionTriggerLin = 1.995f; // 10^(6/20)
-    constexpr float kClipProtectionReduceLin  = 0.316f; // 10^(-10/20) ≈ -10 dB
-    constexpr float kClipProtectionReleaseDb  = 0.0f;
-    constexpr float kClipProtectionReleaseLin = 1.0f;   // 0 dB
-    constexpr double kClipProtectionMinHoldMs = 300.0;  // avoid rapid on/off oscillation
-
-    auto sourcePeakL = processor.getUserSourcePeak(userIndex, 0);
-    auto sourcePeakR = processor.getUserSourcePeak(userIndex, 1);
-    const float sourcePeak = juce::jmax(sourcePeakL, sourcePeakR);
-
-    if (!clipProtectionActive && sourcePeak >= kClipProtectionTriggerLin)
-    {
-        clipProtectionDesiredVolume = (float)volumeSlider.getValue();
-        clipProtectionActive = true;
-        clipProtectionEnteredMs = nowMs;
-        const float clampedVol = kClipProtectionReduceLin;
-        volumeSlider.setValue(clampedVol, juce::dontSendNotification);
-        processor.setUserVolume(userIndex, clampedVol);
-        needRepaint = true;
-    }
-    else if (clipProtectionActive
-             && sourcePeak < kClipProtectionReleaseLin
-             && (nowMs - clipProtectionEnteredMs) >= kClipProtectionMinHoldMs)
-    {
-        const float restoreVol = clipProtectionDesiredVolume;
-        clipProtectionActive = false;
-        volumeSlider.setValue(restoreVol, juce::dontSendNotification);
-        processor.setUserVolume(userIndex, restoreVol);
-        needRepaint = true;
-    }
-
     const bool clipping = displayedPeak >= 1.0f;
     const bool wasPulsing = clipPulsing;
-    if (clipping || clipProtectionActive)
+    if (clipping)
     {
         if (clipStartMs <= 0.0)
             clipStartMs = nowMs;
-        // Flash immediately when protection is active; otherwise use the 500 ms hold
-        clipPulsing = clipProtectionActive || (nowMs - clipStartMs) >= 500.0;
+        clipPulsing = (nowMs - clipStartMs) >= 500.0;
     }
     else
     {
@@ -17063,6 +17044,21 @@ void UserChannelStrip::timerCallback()
 
 void UserChannelStrip::mouseDown(const juce::MouseEvent& event)
 {
+    if (event.mods.isPopupMenu() && nameLabel.getBounds().contains(event.getPosition()))
+    {
+        const auto name = userInfo.name;
+        const bool hidden = processor.isUserChatHidden(name);
+        juce::PopupMenu menu;
+        menu.addItem(1, "Hide chat from " + name, true, hidden);
+        juce::Component::SafePointer<UserChannelStrip> safeThis(this);
+        menu.showMenuAsync(juce::PopupMenu::Options(), [safeThis, name, hidden](int result)
+        {
+            if (safeThis != nullptr && result == 1)
+                safeThis->processor.setUserChatHidden(name, !hidden);
+        });
+        return;
+    }
+
     chordToggleArmed = event.mods.isLeftButtonDown()
         && chordLabel.isVisible()
         && chordLabel.getBounds().contains(event.getPosition());
@@ -17098,6 +17094,7 @@ void UserChannelStrip::mouseUp(const juce::MouseEvent& event)
 
 void UserChannelStrip::volumeChanged()
 {
+    lastVolumeChangeMs = juce::Time::getMillisecondCounterHiRes();
     applyVolumesToProcessor();
 }
 
@@ -17169,15 +17166,6 @@ void UserChannelStrip::applyVolumesToProcessor()
     float pan  = (float)panSlider.getValue();
     bool mute  = muteButton.getToggleState();
     bool solo  = soloButton.getToggleState();
-
-    // While clip protection is active, remember the user's desired volume but
-    // force the actual level to the -10 dB safety value.
-    if (clipProtectionActive)
-    {
-        clipProtectionDesiredVolume = mv;
-        constexpr float kClipProtectionReduceLin = 0.316f; // -10 dB
-        mv = kClipProtectionReduceLin;
-    }
 
     processor.setUserLevel(userIndex, mv, pan, mute, solo);
     // Re-apply per-channel gain overrides for multichan peers

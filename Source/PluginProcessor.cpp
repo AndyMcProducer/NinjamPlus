@@ -11637,6 +11637,37 @@ juce::StringArray NinjamVst3AudioProcessor::getChatMessages()
     return chatHistory;
 }
 
+void NinjamVst3AudioProcessor::setUserChatHidden(const juce::String& userName, bool shouldHide)
+{
+    const juce::String key = normaliseChatTargetNick(userName);
+    if (key.isEmpty())
+        return;
+
+    const juce::ScopedLock lock(chatLock);
+    if (!shouldHide)
+    {
+        hiddenChatUsers.removeString(key);
+        return;
+    }
+
+    hiddenChatUsers.addIfNotAlreadyThere(key);
+    for (int i = juce::jmin(chatHistory.size(), chatSenders.size()); --i >= 0;)
+    {
+        if (normaliseChatTargetNick(chatSenders[i]) == key)
+        {
+            chatHistory.remove(i);
+            chatSenders.remove(i);
+        }
+    }
+    chatRevision.fetch_add(1);
+}
+
+bool NinjamVst3AudioProcessor::isUserChatHidden(const juce::String& userName) const
+{
+    const juce::ScopedLock lock(chatLock);
+    return hiddenChatUsers.contains(normaliseChatTargetNick(userName));
+}
+
 void NinjamVst3AudioProcessor::setLocalChatColourKey(const juce::String& colourKey)
 {
     const juce::String normalised = normaliseChatColourKey(colourKey);
@@ -12592,14 +12623,19 @@ float NinjamVst3AudioProcessor::getUserSourcePeak(int userIndex, int channelInde
             : remoteOpusSourcePeakR[(size_t)userIndex].load(std::memory_order_relaxed);
     }
 
-    // For non-Opus (legacy NINJAM) users, the NJClient channel peak is already pre-volume.
+    // For non-Opus (legacy NINJAM) users the NJClient peak includes the fader,
+    // so divide it out. The soft clipper caps real input at about 0.825; higher
+    // results are stale meter values and are ignored.
     float maxPeak = 0.0f;
     for (int i = 0; i < 32; ++i)
     {
         if (isNinjamRemoteChannelVideoOnly(userIndex, i))
             continue;
-        float p = ninjamClient.GetUserChannelPeak(userIndex, i, channelIndex);
-        if (p > maxPeak) maxPeak = p;
+        float volume = 0.0f;
+        if (ninjamClient.GetUserChannelState(userIndex, i, nullptr, &volume) == nullptr || volume < 0.05f)
+            continue;
+        float p = ninjamClient.GetUserChannelPeak(userIndex, i, channelIndex) / volume;
+        if (p > maxPeak && p <= 0.825f) maxPeak = p;
     }
     return maxPeak;
 }
@@ -19013,6 +19049,9 @@ void NinjamVst3AudioProcessor::processSyncSignal(const juce::String& sender, con
         if (senderLabel.isEmpty())
             senderLabel = senderKey;
 
+        if (isUserChatHidden(senderLabel))
+            return;
+
         {
             juce::ScopedLock lock(chatLock);
             chatHistory.add(makeRichChatLine(senderLabel, kind, url.trim()));
@@ -19980,6 +20019,9 @@ void NinjamVst3AudioProcessor::ChatMessage_Callback(void* userData, NJClient* in
             for (int i=1; i<nparms; ++i)
                 if (parms[i]) line += " " + paramUtf8(parms[i]);
         }
+        // Checked after the hidden sync messages above, so those keep working.
+        if (lineSender.isNotEmpty() && self->isUserChatHidden(lineSender))
+            return;
         {
             const juce::String stored = line;
             // Defer chat history insertion to the message thread to avoid chatLock
