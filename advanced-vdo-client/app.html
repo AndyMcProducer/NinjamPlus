@@ -2758,6 +2758,10 @@
             return vdoIframeBaseUrl() + '?' + iframeParams.toString();
         }
 
+        // Used by the header's "Copy camera link" button, so a second computer
+        // joins with the same room, name and video settings as the built-in camera.
+        window.buildCameraLink = buildIframeUrl;
+
         function handleVdoMessage(data) {
             if (!data || typeof data !== 'object') {
                 return;

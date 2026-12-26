@@ -390,6 +390,7 @@
                 </select>
             </label>
             <button id="obsBtn">Copy OBS Link</button>
+            <button id="cameraLinkBtn" type="button" title="Copy a link that sends the camera of another computer or phone into this room">Copy camera link</button>
             <button id="directorBtn" type="button" title="Open the VDO.Ninja director page for this room in a new tab">Director</button>
         </div>
         <div class="camera-tools">
@@ -752,6 +753,17 @@
                 openDirectorRoom.focus();
             }
         }
+
+        document.getElementById('cameraLinkBtn').addEventListener('click', function () {
+            const frame = appFrame && appFrame.contentWindow;
+            if (!frame || typeof frame.buildCameraLink !== 'function') {
+                statusText.textContent = 'Camera link not ready yet';
+                return;
+            }
+            copyTextToClipboard(frame.buildCameraLink())
+                .then(function () { statusText.textContent = 'Camera link copied. Open it on the other computer.'; })
+                .catch(function () { statusText.textContent = 'Could not copy camera link'; });
+        });
 
         document.getElementById('directorBtn').addEventListener('click', function () {
             window.open(buildDirectorRoomUrl(), '_blank', 'noopener');
