@@ -6232,6 +6232,7 @@ NinjamVst3AudioProcessor::NinjamVst3AudioProcessor()
 void NinjamVst3AudioProcessor::connectToServer(juce::String host, juce::String user, juce::String pass)
 {
     cancelAutoReconnect(false);
+    rememberVideoSyncForReconnect();
     stopNinjamZapVideoTransportForDisconnect();
     stopAdvancedVideoClient();
     ninjamZapServerVideoSupported.store(false, std::memory_order_relaxed);
@@ -6401,6 +6402,7 @@ void NinjamVst3AudioProcessor::connectToServer(juce::String host, juce::String u
 
 void NinjamVst3AudioProcessor::disconnectFromServer()
 {
+    rememberVideoSyncForReconnect();
     cancelAutoReconnect(true);
     duplicateNameRetryEnabled = false;
     pendingConnectNameAttempt = 0;
@@ -10817,7 +10819,54 @@ void NinjamVst3AudioProcessor::stopAdvancedVideoClient()
     advancedVideoHelperPort.store(0);
 }
 
+void NinjamVst3AudioProcessor::rememberVideoSyncForReconnect()
+{
+    // Disconnect followed by connect calls this twice. By then sync is already off,
+    // so the session saved by the first call is kept.
+    if (!vdoVideoSyncEnabled.load(std::memory_order_relaxed)
+        || !videoHelperRunning.load(std::memory_order_relaxed)
+        || advancedVideoHelperPort.load() <= 0)
+        return;
 
+    videoSyncResume.server = currentServer.trim();
+    videoSyncResume.userKey = canonicalDelayUserKey(currentUser);
+    videoSyncResume.helperPort = advancedVideoHelperPort.load();
+    const juce::ScopedLock lock(vdoRoomLock);
+    videoSyncResume.roomServerKey = announcedVdoRoomServerKey;
+    videoSyncResume.roomName = announcedVdoRoomName;
+    videoSyncResume.roomOwnedLocally = announcedVdoRoomOwnedLocally;
+}
+
+void NinjamVst3AudioProcessor::resumeVideoSyncAfterReconnect()
+{
+    const VideoSyncResume resume = std::exchange(videoSyncResume, {});
+    // The page's room and camera label belong to one server and one name.
+    // For any other, the page reports that it has to be reopened.
+    if (resume.helperPort <= 0
+        || vdoVideoSyncEnabled.load(std::memory_order_relaxed)
+        || ninjamZapVideoEnabled.load(std::memory_order_relaxed)
+        || resume.server.isEmpty()
+        || !resume.server.equalsIgnoreCase(currentServer.trim())
+        || resume.userKey.isEmpty()
+        || resume.userKey != canonicalDelayUserKey(currentUser))
+        return;
+
+    advancedVideoHelperPort.store(resume.helperPort);
+    if (!ensureAdvancedVideoClientStarted())
+        return;
+    if (advancedVideoHelperPort.load() != resume.helperPort)
+    {
+        // Another program took the port, so the open page cannot reach us.
+        stopAdvancedVideoClient();
+        return;
+    }
+
+    if (resume.roomName.isNotEmpty() && getVdoRoomNameForServer(resume.roomServerKey).isEmpty())
+        rememberVdoRoomNameForServer(resume.roomServerKey, resume.roomName, resume.roomOwnedLocally);
+    vdoVideoSyncEnabled.store(true, std::memory_order_relaxed);
+    intervalHelperPayloadForceWrite.store(true, std::memory_order_release);
+    addSystemChatLine("Camera sync resumed.");
+}
 
 namespace
 {
@@ -24141,6 +24190,7 @@ void NinjamVst3AudioProcessor::timerCallback()
             }
             lastBroadcastIntervalTag.store(-1);
             setIntervalSyncStatusText({});
+            resumeVideoSyncAfterReconnect();
             syncLocalIntervalChannelConfig();
         }
         else if (status == NJClient::NJC_STATUS_DISCONNECTED)

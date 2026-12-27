@@ -63,6 +63,54 @@ function helperUrl(overrides = {}) {
 	return "/buffer-room?" + params.toString();
 }
 
+for (const failure of ["app closed", "server connection lost"]) {
+    test(`warns that sync is off and clears when it returns: ${failure}`, async ({ page }) => {
+        await page.clock.install();
+        let running = true;
+        let wallClockMs = 1000;
+        await page.route("**/intervals", route => {
+            if (!running && failure === "app closed") return route.abort();
+            if (running) wallClockMs += 500;
+            return route.fulfill({ contentType: "application/json", body: JSON.stringify([
+                { type: "intervalInfo", interval: 3, bpm: 120, bpi: 16, wallClockMs, localUserKey: "local-user" },
+                { type: "videoTimecode", userId: "remote-user", interval: 3, timecode: 0,
+                  intervalMeasurementSeen: true, bufferCalculated: true, receiverBufferMs: 800,
+                  receiverBufferFinal: true, syncRoute: "CHAT" }
+            ]) });
+        });
+        const poll = async times => { for (let i = 0; i < times; i++) { await page.clock.runFor(800); await page.waitForTimeout(60); } };
+        await page.goto(helperUrl({ label: "local-user", vdoSyncUserKey: "local-user" }));
+        const app = (await vdoFrame(page)).parentFrame();
+        const warning = page.locator("#syncWarning");
+        await (await vdoFrame(page)).evaluate(() => parent.postMessage({ streamIDs: { stream: "remote-user" } }, "*"));
+        await poll(8);
+        await expect(warning).toBeHidden();
+        await expect(app.locator(".peer-route")).toHaveText("CHAT");
+        await expect(page.locator("#peer-sync-light-remote-user")).toHaveClass(/ok/);
+
+        running = false;
+        await poll(9);
+        await expect(warning).toBeVisible();
+        await expect(warning).toContainText("Camera sync is off");
+        await expect(app.locator(".peer-light.ok")).toHaveCount(0);
+        await expect(page.locator("#peer-sync-light-remote-user.ok")).toHaveCount(0);
+
+        running = true;
+        await poll(4);
+        await expect(warning).toBeHidden();
+        await expect(app.locator(".peer-route")).toHaveText("CHAT");
+    });
+}
+
+test("asks for the page to be reopened when the NINJAM name changed", async ({ page }) => {
+    let clock = 1000;
+    await page.route("**/intervals", route => route.fulfill({ contentType: "application/json", body: JSON.stringify([
+        { type: "intervalInfo", interval: 3, bpm: 120, bpi: 16, wallClockMs: clock++, localUserKey: "tester1" }
+    ]) }));
+    await page.goto(helperUrl({ vdoSyncUserKey: "tester" }));
+    await expect(page.locator("#syncWarning")).toContainText("name in NINJAMplus has changed");
+});
+
 for (const removal of ['roster', 'disconnect']) {
 test(`does not resurrect a camera removed by ${removal} before native user discovery`, async ({ page }) => {
     let active = false;

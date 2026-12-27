@@ -2319,8 +2319,10 @@
             const users = getTrackedUserKeys();
             for (let i = 0; i < users.length; i++) {
                 const userKey = users[i];
-                const diagnostics = ninjamSync.remoteDiagnostics[userKey]
-                    || { ok: false, text: 'interval pending', statusLabel: 'NO RCV / NO SENT' };
+                const diagnostics = vdoState.syncOff
+                    ? { ok: false, text: 'sync off', statusLabel: 'SYNC OFF' }
+                    : (ninjamSync.remoteDiagnostics[userKey]
+                        || { ok: false, text: 'interval pending', statusLabel: 'NO RCV / NO SENT' });
                 const chunkStats = vdoState.chunkStatsByUser[userKey] || {};
                 const chunkStatsFresh = typeof chunkStats.updatedAt === 'number' && (Date.now() - chunkStats.updatedAt) < 8000;
                 const videoMissing = !userHasCameraTargets(userKey);
@@ -3003,6 +3005,11 @@
             }
             if (event.data && typeof event.data === 'object' && event.data.type === 'ninjam-vdo-camera-settings') {
                 applyLiveCameraSettings(event.data.settings || {}, event.data.changed || '');
+                return;
+            }
+            if (event.data && typeof event.data === 'object' && event.data.type === 'ninjamSyncOff') {
+                vdoState.syncOff = event.data.off === true;
+                updateSyncStatus();
                 return;
             }
             if (!event.data || typeof event.data !== 'object' || event.data.type !== 'ninjamOffsetUpdate') {

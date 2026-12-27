@@ -358,10 +358,25 @@
             color: rgba(0,0,0,var(--beat-number-alpha,0.95));
             box-shadow: 0 2px 7px rgba(255,253,208,var(--beat-glow-alpha,0.85));
         }
+        .sync-warning {
+            flex: 1 0 100%;
+            box-sizing: border-box;
+            padding: 8px 10px;
+            border: 1px solid #cf4343;
+            border-radius: 6px;
+            background: #3a1a1e;
+            color: #ffd9d9;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        .sync-warning[hidden] {
+            display: none;
+        }
     </style>
 </head>
 <body>
     <div class="bar">
+        <div class="sync-warning" id="syncWarning" role="status" hidden></div>
         <span class="room" id="roomText"></span>
         <button id="peerInfoToggle" class="peer-info-toggle" type="button" title="Hide peer info">Info</button>
         <div class="obs-tools">
@@ -466,6 +481,7 @@
         const vdoCameraBgImage = document.getElementById('vdoCameraBgImage');
         const peerOffsets = document.getElementById('peerOffsets');
         const statusText = document.getElementById('statusText');
+        const syncWarning = document.getElementById('syncWarning');
         const vdoCredit = document.getElementById('vdoCredit');
         const vdoCreditMenu = document.getElementById('vdoCreditMenu');
         const openDirectorRoom = document.getElementById('openDirectorRoom');
@@ -856,6 +872,50 @@
         let lastRosterRevision = '';
         let intervalInfo = null;
         const userStaleMs = 12000;
+        // The camera runs in this page without the app, so sync can stop unnoticed.
+        const syncOffAfterMs = 4000;
+        const syncOffAfterPolls = 3;
+        let appSeenAt = Date.now();
+        let appPollsMissed = 0;
+        let lastAppClockMs = NaN;
+        let appUserKey = '';
+        let syncOff = false;
+
+        function noteAppAlive(msg) {
+            const clockMs = Number(msg.wallClockMs);
+            // An app that lost its server keeps serving its last snapshot.
+            if (isFinite(clockMs) && clockMs === lastAppClockMs) {
+                return;
+            }
+            lastAppClockMs = clockMs;
+            appSeenAt = Date.now();
+            appPollsMissed = 0;
+            appUserKey = String(msg.localUserKey || '').trim().toLowerCase();
+        }
+
+        function updateSyncWarning() {
+            // Background tabs poll rarely, so elapsed time alone is not enough.
+            appPollsMissed += 1;
+            const off = appPollsMissed > syncOffAfterPolls && Date.now() - appSeenAt > syncOffAfterMs;
+            const pageUserKey = String(query.get('vdoSyncUserKey') || '').trim().toLowerCase();
+            let text = '';
+            if (off) {
+                text = 'Camera sync is off. Connect to the server in NINJAMplus. If this message stays, close this page and click the camera button in NINJAMplus.';
+            } else if (pageUserKey && appUserKey && pageUserKey !== appUserKey) {
+                text = 'Your name in NINJAMplus has changed, so others cannot sync this camera. Close this page and click the camera button in NINJAMplus.';
+            }
+            if (syncWarning.textContent !== text) {
+                syncWarning.textContent = text;
+                syncWarning.hidden = !text;
+            }
+            if (off !== syncOff) {
+                syncOff = off;
+                Object.keys(knownUsers).forEach(updatePeerSyncLight);
+                if (appFrame.contentWindow) {
+                    appFrame.contentWindow.postMessage({ type: 'ninjamSyncOff', off: off }, window.location.origin);
+                }
+            }
+        }
 
         function getBeatCounterState() {
             const info = intervalInfo || {};
@@ -956,9 +1016,9 @@
             const video = videoHealthByUser[key];
             const fresh = video && Date.now() - video.at < 8000;
             const videoOk = fresh && video.ok;
-            return Object.assign({}, sync, { ok: sync.ok && videoOk,
-                text: sync.text + ' | ' + (fresh ? video.text : 'video pending'),
-                statusLabel: sync.statusLabel });
+            return Object.assign({}, sync, { ok: sync.ok && videoOk && !syncOff,
+                text: (syncOff ? 'sync off' : sync.text) + ' | ' + (fresh ? video.text : 'video pending'),
+                statusLabel: syncOff ? 'SYNC OFF' : sync.statusLabel });
         }
 
         function fmtMeasured(v) {
@@ -1407,10 +1467,15 @@
             const items = Array.isArray(payload) ? payload : [payload];
             let changed = false;
             let updated = false;
+            // A source without interval info has no clock to check, but it is answering.
+            if (items.length > 0 && !items.some(function (item) { return item && item.type === 'intervalInfo'; })) {
+                noteAppAlive({});
+            }
             for (let i = 0; i < items.length; i++) {
                 const msg = items[i] || {};
                 const type = String(msg.type || '');
                 if (type === 'intervalInfo') {
+                    noteAppAlive(msg);
                     const timingOriginMs = (typeof msg.wallClockMs === 'number' && isFinite(msg.wallClockMs)) ? msg.wallClockMs : Date.now();
                     intervalInfo = {
                         interval: msg.interval,
@@ -1547,6 +1612,7 @@
             }
             function tick() {
                 Promise.resolve(pollIntervalUsers()).finally(function () {
+                    updateSyncWarning();
                     setTimeout(tick, 800);
                 });
             }

@@ -1668,6 +1668,7 @@ int main(int argc, char* argv[])
         const int alphaAcceptedBeforeReconnect = alpha->processor.getAcceptedRemoteSyncMarkersForIntegrationTest();
         if (result == 0)
         {
+            const int portBeforeReconnect = bravo->processor.getVideoHelperPortForIntegrationTest();
             bravo->processor.disconnectFromServer();
             // Rejoin before alpha's 350 ms roster prune. The sender's absolute
             // counter restarts at zero, so acceptance must follow peer lifecycle
@@ -1676,11 +1677,15 @@ int main(int argc, char* argv[])
             bravo->processor.connectToServer("127.0.0.1:" + juce::String(serverPort), "bravo", "testpass");
             if (!waitForConnected({ alpha.get(), bravo.get() }, 5000))
                 result = fail("bravo did not reconnect");
-            if (result == 0 && !bravo->processor.startVideoSyncForIntegrationTest())
-                result = fail("bravo loopback video helper did not restart after reconnect");
+            // An open browser page keeps polling this port, so sync must return by itself.
+            if (result == 0 && bravo->processor.getVideoHelperPortForIntegrationTest() != portBeforeReconnect)
+                result = fail("bravo's camera sync did not resume on the same port after reconnect");
         }
         if (result == 0)
             pump({ alpha.get(), bravo.get() }, 5200);
+        if (result == 0
+            && !observeRemote(bravo->processor.getVideoHelperPortForIntegrationTest(), "alpha").bufferCalculated)
+            result = fail("bravo's resumed camera sync did not measure alpha");
 
         const auto alphaAfterReconnect = observeRemote(alpha->processor.getVideoHelperPortForIntegrationTest(), "bravo");
         if (result == 0 && !alphaAfterReconnect.bufferCalculated)
@@ -1713,6 +1718,17 @@ int main(int argc, char* argv[])
                 juce::JSON::toString(juce::var(staleTag.get())));
             if (alpha->processor.getAcceptedRemoteSyncMarkersForIntegrationTest() != acceptedBeforeRetiredMarker)
                 result = fail("alpha accepted a delayed marker from bravo's retired sync session");
+        }
+        if (result == 0)
+        {
+            // The open page is labelled with the old name, so it must be reopened.
+            bravo->processor.disconnectFromServer();
+            pump({ alpha.get(), bravo.get() }, 500);
+            bravo->processor.connectToServer("127.0.0.1:" + juce::String(serverPort), "charlie", "testpass");
+            if (!waitForConnected({ alpha.get(), bravo.get() }, 5000))
+                result = fail("bravo did not reconnect under another name");
+            else if (bravo->processor.getVideoHelperPortForIntegrationTest() != 0)
+                result = fail("camera sync resumed for a page that belongs to another name");
         }
     }
 

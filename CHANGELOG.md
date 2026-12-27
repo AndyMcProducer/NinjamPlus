@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.12.3 - 2026-12-27
+
+### Camera Sync After Reconnecting
+
+- Restart camera sync automatically when you rejoin the same server with the same name. Before, sync stayed off until the camera button was clicked again, even though the camera kept working.
+- Show a warning on the video page when camera sync is off, instead of leaving old green lights on.
+- Ask for the video page to be reopened when your NINJAM name has changed.
+
 ## v0.12.2 - 2026-12-26
 
 ### Lower CPU Use in the Main Window

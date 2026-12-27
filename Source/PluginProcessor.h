@@ -1680,6 +1680,17 @@ private:
     bool ensureZapVideoClientStarted();
     bool stopVdoVideoSync();
     void stopAdvancedVideoClient();
+    // The browser page outlives a disconnect, so remember its session and restart
+    // sync for it when the same user returns to the same server.
+    struct VideoSyncResume
+    {
+        juce::String server, userKey, roomServerKey, roomName;
+        bool roomOwnedLocally = false;
+        int helperPort = 0;
+    };
+    VideoSyncResume videoSyncResume;
+    void rememberVideoSyncForReconnect();
+    void resumeVideoSyncAfterReconnect();
     void beginVideoLaunchWorker(juce::String room);
     juce::String getVdoRoomNameForServer(const juce::String& serverKey) const;
     bool rememberVdoRoomNameForServer(const juce::String& serverKey, const juce::String& room, bool ownedLocally);
