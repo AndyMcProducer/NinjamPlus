@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.12.4 - 2026-12-30
+
+### Multi-Channel Layout
+
+- Keep the CH, - and + labels readable after adding channels, instead of turning into "...".
+- Keep Auto-Tune beside the Ch1 name instead of moving it up next to the channel buttons.
+- Keep Ch1 at full size with its VST button. Adding a second channel used to hide that button.
+- Make added channels thinner, and put the I/O button under the mono/stereo button when there is more than one channel.
+- Stop the CPU text from covering the channel buttons.
+
 ## v0.12.3 - 2026-12-27
 
 ### Camera Sync After Reconnecting

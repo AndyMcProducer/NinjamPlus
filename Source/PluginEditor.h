@@ -2616,6 +2616,17 @@ public:
                                            : juce::Colours::white.withAlpha(0.09f));
         g.fillRect(button.getLocalBounds());
     }
+
+    void drawButtonText(juce::Graphics& g, juce::TextButton& button, bool, bool) override
+    {
+        // The stock version insets the text by the corner size, which on a half
+        // this narrow leaves so little room that "+" turns into an ellipsis.
+        g.setColour(button.findColour(juce::TextButton::textColourOffId)
+                        .withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.5f));
+        g.setFont(juce::Font(14.0f, juce::Font::bold));
+        g.drawText(button.getButtonText(), button.getLocalBounds(),
+                   juce::Justification::centred, false);
+    }
 };
 
 // The skin picker always reads "Skin": the applied skin is obvious from the
@@ -2764,20 +2775,24 @@ public:
         g.setColour(outline);
         g.drawRoundedRectangle(r, 3.0f, 1.0f);
 
-        // Chevron first, so the label gets whatever room is left.
-        const auto arrow = r.removeFromRight(juce::jmin(11.0f, r.getWidth() * 0.30f));
-        const float cy = arrow.getCentreY();
-        juce::Path p;
-        p.startNewSubPath(arrow.getX() + 3.0f, cy - 2.0f);
-        p.lineTo(arrow.getCentreX(), cy + 3.0f);
-        p.lineTo(arrow.getRight() - 3.0f, cy - 2.0f);
-        g.setColour(box.findColour(juce::ComboBox::arrowColourId)
-                        .withAlpha(box.isEnabled() ? 0.9f : 0.2f));
-        g.strokePath(p, juce::PathStrokeType(2.0f));
+        // Chevron first, so the label gets whatever room is left. On a thin
+        // strip there is only room for one of them, and the label wins.
+        if (width >= 35)
+        {
+            const auto arrow = r.removeFromRight(juce::jmin(11.0f, r.getWidth() * 0.30f));
+            const float cy = arrow.getCentreY();
+            juce::Path p;
+            p.startNewSubPath(arrow.getX() + 3.0f, cy - 2.0f);
+            p.lineTo(arrow.getCentreX(), cy + 3.0f);
+            p.lineTo(arrow.getRight() - 3.0f, cy - 2.0f);
+            g.setColour(box.findColour(juce::ComboBox::arrowColourId)
+                            .withAlpha(box.isEnabled() ? 0.9f : 0.2f));
+            g.strokePath(p, juce::PathStrokeType(2.0f));
+        }
 
         g.setColour(text);
         g.setFont(juce::Font(juce::jmin(12.5f, r.getHeight() * 0.68f), juce::Font::bold));
-        g.drawFittedText("I/O", r.toNearestInt().reduced(2, 0),
+        g.drawFittedText("I/O", r.toNearestInt().reduced(1, 0),
                          juce::Justification::centred, 1, 0.9f);
     }
 };

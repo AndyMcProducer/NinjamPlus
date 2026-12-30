@@ -1686,6 +1686,10 @@ void FaderLookAndFeel::drawLinearSliderBackground(juce::Graphics& g, int x, int 
         float zeroProp = slider.valueToProportionOfLength(1.0);
         zeroProp = juce::jlimit(0.0f, 1.0f, zeroProp);
 
+        // On a thin strip the labels would be cut down to their first character,
+        // so only the tick marks are drawn there.
+        const bool showTickLabels = bounds.getRight() - (tickX + 4) >= 14;
+
         for (int i = 0; i <= numTicksBelowZero + 1; ++i)
         {
             float prop = zeroProp * (float)i / (float)numTicksBelowZero;
@@ -1703,6 +1707,9 @@ void FaderLookAndFeel::drawLinearSliderBackground(juce::Graphics& g, int x, int 
             g.setColour(juce::Colours::lightgrey.withAlpha(alpha));
             g.drawLine((float)(track.getX() - 6), (float)yPos,
                        (float)(tickX + 4), (float)yPos);
+
+            if (!showTickLabels)
+                continue;
 
             juce::String label;
             if (i == numTicksBelowZero)
@@ -10029,6 +10036,8 @@ NinjamVst3AudioProcessorEditor::NinjamVst3AudioProcessorEditor (NinjamVst3AudioP
     addAndMakeVisible(channelStepperPlate);
     addAndMakeVisible(channelStepperLabel);
     channelStepperLabel.setJustificationType(juce::Justification::centred);
+    // No inset: the caption slot is only just wide enough for "CH".
+    channelStepperLabel.setBorderSize(juce::BorderSize<int>(0));
     channelStepperLabel.setFont(juce::Font(10.0f, juce::Font::bold));
     channelStepperLabel.setColour(juce::Label::textColourId, juce::Colours::white);
     channelStepperLabel.setInterceptsMouseClicks(false, false);
@@ -11485,11 +11494,14 @@ void NinjamVst3AudioProcessorEditor::resized()
     removeLocalChannelButton.setEnabled(audioProcessor.getNumLocalChannels() > 1);
     // When popped out, make local channel columns the same width as remote strips (80px).
     // Otherwise use the normal narrower layout.
-    const int localColWidth = usersPoppedOut ? 80 : 40;
+    const int localColWidth = usersPoppedOut ? 80 : 54;
     int baseLocalWidth = showSeparateVoiceChannel ? 120 : (usersPoppedOut ? 80 : 140);
     int extraPerTrack = localColWidth;
     int voiceColumnWidth = showSeparateVoiceChannel ? 62 : 0;
-    int localWidth = baseLocalWidth + voiceColumnWidth + (numLocal - 1) * extraPerTrack;
+    // Width of the area with a single channel. The voice column and channel 1
+    // keep the size they have there; added channels are thinner and go beside them.
+    const int singleChannelWidth = baseLocalWidth + voiceColumnWidth;
+    int localWidth = singleChannelWidth + (numLocal - 1) * extraPerTrack;
 
     // Take the users header from the FULL width before splitting into local/master/user.
     // This keeps Transmit, Monitor, bitrate, MIDI/OSC, Spread Outputs, and Popout controls
@@ -11585,7 +11597,7 @@ void NinjamVst3AudioProcessorEditor::resized()
     if (usersPoppedOut)
         maxLocalWidth = area.getWidth() - masterWidth;
     else
-        maxLocalWidth = area.getWidth() - masterWidth - 200; // leave some room for user area
+        maxLocalWidth = area.getWidth() - masterWidth - 150; // leave some room for user area
     if (maxLocalWidth < 200) maxLocalWidth = 200;
     if (localWidth > maxLocalWidth)
         localWidth = maxLocalWidth;
@@ -11622,41 +11634,33 @@ void NinjamVst3AudioProcessorEditor::resized()
     // CH / - / + stepper anchored to the RIGHT edge, just left of voice toggle.
     // It occupies exactly the width the old pair of buttons had (48px).
     auto stepperArea = localHeader.removeFromRight(48);
-    // Auto-tune button to the left of -/+ buttons.
-    // When only 1 local channel is available (e.g. server has limited channels),
-    // the local area is too narrow for the AT button in the header. In that case
-    // we leave autoTuneArea empty here and position it next to the channel name
-    // below, in line with the voice button.
-    juce::Rectangle<int> autoTuneArea;
-    const bool singleLocalChannel = (numLocal == 1);
-    if (!singleLocalChannel)
-    {
-        localHeader.removeFromRight(2);
-        autoTuneArea = localHeader.removeFromRight(28);
-    }
-    autoTuneButton.setBounds(autoTuneArea);
     if (!showSeparateVoiceChannel)
         voiceChatButton.setBounds(voiceToggleArea.reduced(1, 0));
-    // Chord stats fills any remaining space between chord label and -/+ buttons
-    const bool showChordStats = localHeader.getWidth() >= 90;
-    localChordStatsLabel.setVisible(showChordStats);
-    localChordStatsLabel.setBounds(showChordStats ? localHeader : juce::Rectangle<int>());
     auto localInner = localArea.reduced(4);
 
     int meterWidth = 18;
     int totalWidth = localInner.getWidth();
-    int totalColumns = numLocal + (showSeparateVoiceChannel ? 1 : 0);
-    int columnWidth = totalWidth / juce::jmax(1, totalColumns);
+    const int numExtraChannels = numLocal - 1;
+    const int firstColumnWidth = (singleChannelWidth - 8) / (showSeparateVoiceChannel ? 2 : 1);
+    int voiceColumn = showSeparateVoiceChannel ? firstColumnWidth : 0;
+    // When the window is too narrow for every added channel at full width, the
+    // voice column gives up room before the added channels get squeezed.
+    if (showSeparateVoiceChannel && numExtraChannels > 0)
+        voiceColumn = juce::jlimit(juce::jmin(66, firstColumnWidth), firstColumnWidth,
+                                   totalWidth - firstColumnWidth - numExtraChannels * extraPerTrack);
+    const int extraColumnWidth = numExtraChannels > 0
+        ? juce::jmax(0, totalWidth - firstColumnWidth - voiceColumn) / numExtraChannels
+        : 0;
 
-    // Line the -/+ buttons up with the channel column underneath them: the
-    // pair spans the name/VST area of the right-hand column (meter excluded)
-    // so both of its edges line up with the controls below. Falls back to the
+    // Line the -/+ buttons up with the right-hand edge of the channels. The
+    // pair is as wide as the name/VST area of channel 1 (meter excluded), so it
+    // stays the same size however many channels there are. Falls back to the
     // right-anchored header position when the column is too narrow or when the
     // buttons would collide with the header labels.
     {
-        const int contentLeft = localInner.getRight() - columnWidth + meterWidth;
+        const int contentLeft = localInner.getRight() - firstColumnWidth + meterWidth;
         const int contentRight = localInner.getRight();
-        const int leftLimit = juce::jmax(localChordLabel.getRight() + 4, autoTuneArea.getRight() + 2);
+        const int leftLimit = localChordLabel.getRight() + 4;
         const int rightLimit = showSeparateVoiceChannel ? localArea.getRight() : voiceToggleArea.getX();
         const int alignedLeft = juce::jmax(contentLeft, leftLimit);
         const int alignedRight = juce::jmin(contentRight, rightLimit);
@@ -11666,6 +11670,13 @@ void NinjamVst3AudioProcessorEditor::resized()
             stepperArea = juce::Rectangle<int>(alignedLeft, stepperArea.getY(),
                                                pairWidth, stepperArea.getHeight());
     }
+
+    // Chord stats fills any remaining space between chord label and -/+ buttons
+    localHeader.setRight(juce::jmax(localHeader.getX(),
+                                    juce::jmin(localHeader.getRight(), stepperArea.getX() - 2)));
+    const bool showChordStats = localHeader.getWidth() >= 90;
+    localChordStatsLabel.setVisible(showChordStats);
+    localChordStatsLabel.setBounds(showChordStats ? localHeader : juce::Rectangle<int>());
 
     // Split the stepper into its caption and its two halves: CH | - | +.
     {
@@ -11704,7 +11715,7 @@ void NinjamVst3AudioProcessorEditor::resized()
 
     if (showSeparateVoiceChannel)
     {
-        juce::Rectangle<int> col = localInner.removeFromLeft(columnWidth);
+        juce::Rectangle<int> col = localInner.removeFromLeft(voiceColumn);
         const auto pulseBounds = col;
         auto meterArea = col.removeFromLeft(meterWidth);
         auto nameArea = col.removeFromTop(18);
@@ -11734,32 +11745,53 @@ void NinjamVst3AudioProcessorEditor::resized()
 
     for (int i = 0; i < numLocal; ++i)
     {
-        juce::Rectangle<int> col = localInner.removeFromLeft(columnWidth);
+        juce::Rectangle<int> col = localInner.removeFromLeft(i == 0 ? firstColumnWidth : extraColumnWidth);
         const auto pulseBounds = col;
         auto meterArea = col.removeFromLeft(meterWidth);
         auto nameArea = col.removeFromTop(18);
         const bool showVst3Rack = i == 0 && audioProcessor.isVst3HostingAvailable();
         auto vstArea = showVst3Rack ? col.removeFromTop(20) : juce::Rectangle<int>();
-        vst3RackButton.setVisible(showVst3Rack);
+        // Only channel 1 has the rack button; the other channels must not hide it.
         if (i == 0)
+        {
+            vst3RackButton.setVisible(showVst3Rack);
             vst3RackButton.setBounds(vstArea.reduced(1, 1));
+        }
         auto dbArea = col.removeFromBottom(16);
-        // The mono/stereo switch and the I/O picker share a single row on the
-        // channel strip, side by side above the level readout, with a couple
-        // of px between them so the pair reads as two separate buttons.
-        auto inputRow = col.removeFromBottom(20);
-        auto inputModeArea = inputRow.removeFromLeft(26);
-        inputRow.removeFromLeft(6);
-        auto inputArea = inputRow;
+        // The mono/stereo switch and the I/O picker sit above the level
+        // readout. A single channel is wide enough to show them side by side;
+        // with several channels the I/O picker goes underneath the switch.
+        juce::Rectangle<int> inputModeArea, inputArea;
+        if (numLocal > 1)
+        {
+            const int buttonWidth = juce::jmin(48, col.getWidth());
+            const auto centred = [buttonWidth](juce::Rectangle<int> row)
+            {
+                return row.withSizeKeepingCentre(buttonWidth, row.getHeight());
+            };
+            inputArea = centred(col.removeFromBottom(20));
+            col.removeFromBottom(3);
+            inputModeArea = centred(col.removeFromBottom(20));
+        }
+        else
+        {
+            auto inputRow = col.removeFromBottom(20);
+            inputModeArea = inputRow.removeFromLeft(26);
+            inputRow.removeFromLeft(6);
+            inputArea = inputRow;
+        }
         // A few px of air between the button row and the send knobs so the
         // knobs don't sit on top of the buttons.
         col.removeFromBottom(4);
         auto sendArea = col.removeFromBottom(34);
         // Inset the pair from the column edges and leave a gap between the two
-        // halves so the knobs and their captions don't crowd each other.
-        sendArea = sendArea.reduced(6, 0);
-        auto revArea = sendArea.removeFromLeft(juce::jmax(1, (sendArea.getWidth() - 6) / 2));
-        sendArea.removeFromLeft(6);
+        // halves so the knobs and their captions don't crowd each other. A thin
+        // strip has no room to spare, so there the knobs get nearly all of it.
+        const bool thinStrip = sendArea.getWidth() < 50;
+        const int sendGap = thinStrip ? 2 : 6;
+        sendArea = sendArea.reduced(thinStrip ? 0 : 6, 0);
+        auto revArea = sendArea.removeFromLeft(juce::jmax(1, (sendArea.getWidth() - sendGap) / 2));
+        sendArea.removeFromLeft(sendGap);
         auto dlyArea = sendArea;
         auto revLabelArea = revArea.removeFromTop(10);
         auto dlyLabelArea = dlyArea.removeFromTop(10);
@@ -11767,18 +11799,19 @@ void NinjamVst3AudioProcessorEditor::resized()
         localPeakMeters[(size_t)i].setBounds(meterArea);
         localInputSelectors[(size_t)i].setBounds(inputArea);
         localInputModeSelectors[(size_t)i].setBounds(inputModeArea);
+        const juce::BorderSize<int> labelBorder = thinStrip ? juce::BorderSize<int>(0)
+                                                            : juce::BorderSize<int>(1, 5, 1, 5);
+        localDbLabels[(size_t)i].setBorderSize(labelBorder);
+        localDbLabels[(size_t)i].setMinimumHorizontalScale(thinStrip ? 0.55f : 0.0f);
+        localChannelNameLabels[(size_t)i].setBorderSize(labelBorder);
+        localReverbSendLabels[(size_t)i].setBorderSize(labelBorder);
+        localDelaySendLabels[(size_t)i].setBorderSize(labelBorder);
+        localDbLabels[(size_t)i].setFont(juce::Font(thinStrip ? 9.0f : 15.0f));
         localDbLabels[(size_t)i].setBounds(dbArea);
-        // When single channel, reserve space on the right of the name for the AT button
-        if (singleLocalChannel && i == 0)
-        {
-            auto atArea = nameArea.removeFromRight(28);
-            localChannelNameLabels[(size_t)i].setBounds(nameArea);
-            autoTuneButton.setBounds(atArea);
-        }
-        else
-        {
-            localChannelNameLabels[(size_t)i].setBounds(nameArea);
-        }
+        // Auto-tune keeps its place to the right of the first channel's name
+        if (i == 0)
+            autoTuneButton.setBounds(nameArea.removeFromRight(28));
+        localChannelNameLabels[(size_t)i].setBounds(nameArea);
         localReverbSendLabels[(size_t)i].setBounds(revLabelArea);
         localDelaySendLabels[(size_t)i].setBounds(dlyLabelArea);
         localChannelPulseBounds[(size_t)i] = pulseBounds.expanded(1);
