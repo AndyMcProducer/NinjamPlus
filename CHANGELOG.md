@@ -10,6 +10,11 @@
 - Make added channels thinner, and put the I/O button under the mono/stereo button when there is more than one channel.
 - Stop the CPU text from covering the channel buttons.
 
+### CPU Spikes with Spread Outputs
+
+- Decode each player's audio in small steps instead of up to 2.5 seconds at once. This removes large jumps in audio load that could show up as CPU spikes on some outputs.
+- Fix leftover Opus data being decoded as audio when a player's data ran short.
+
 ## v0.12.3 - 2026-12-27
 
 ### Camera Sync After Reconnecting

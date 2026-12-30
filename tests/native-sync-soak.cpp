@@ -13,6 +13,14 @@
 #include <thread>
 #include <vector>
 
+#if JUCE_WINDOWS
+ #define NOMINMAX
+ #include <windows.h>
+ #include <psapi.h>
+ #include <tlhelp32.h>
+ #include <intrin.h>
+#endif
+
 int NinjamVst3AudioProcessor::measurePendingIntervalForIntegrationTest(int ageMs, bool withAudioGuid, bool hasPlaybackBoundary)
 {
     const juce::String sender = "startup-probe";
@@ -428,7 +436,8 @@ constexpr int blockSize = 480;
 
 struct Client
 {
-    explicit Client(juce::String clientName, int outputPairs = 0) : name(std::move(clientName))
+    explicit Client(juce::String clientName, int outputPairs = 0, int samplesPerBlock = ::blockSize)
+        : name(std::move(clientName)), blockSize(samplesPerBlock)
     {
         for (int bus = 1; bus < outputPairs; ++bus)
             if (auto* output = processor.getBus(false, bus))
@@ -469,10 +478,14 @@ struct Client
 
         audioThread = std::thread([this]
         {
+           #if JUCE_WINDOWS
+            if (realtimePriority)
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+           #endif
             juce::AudioBuffer<float> audio(audioChannels, blockSize);
             juce::MidiBuffer midi;
             bool firstBlock = true;
-            const double blockDurationMs = blockSize * 1000.0 / sampleRate;
+            const double blockDurationMs = blockSize * 1000.0 / (sampleRate * clockRate);
             double nextBlockMs = juce::Time::getMillisecondCounterHiRes();
             std::ofstream inputCapture, outputCapture, clockCapture;
             juce::uint32 noiseState = name == "alpha" ? 57 : 93;
@@ -521,6 +534,23 @@ struct Client
                 }
                 if (firstBlock)
                     std::cout << "phase: " << name << " first audio-thread processBlock" << std::endl;
+                if (musicSource)
+                {
+                    // Loud and near-silent passages, because a quiet stream arrives in long bursts.
+                    const double seconds = (double)musicSample / sampleRate;
+                    const float level = std::fmod(seconds, 6.0) < 3.0 ? 0.25f : 0.002f;
+                    for (int sample = 0; sample < blockSize; ++sample, ++musicSample)
+                    {
+                        noiseState ^= noiseState << 13;
+                        noiseState ^= noiseState >> 17;
+                        noiseState ^= noiseState << 5;
+                        const double t = (double)musicSample / sampleRate;
+                        const float noise = (float)(noiseState & 65535u) / 32768.0f - 1.0f;
+                        audio.setSample(0, sample, level * (0.2f * noise
+                            + 0.5f * (float)std::sin(t * 220.0 * juce::MathConstants<double>::twoPi)
+                            + 0.3f * (float)std::sin(t * 1237.0 * juce::MathConstants<double>::twoPi)));
+                    }
+                }
                 const auto blockStartTicks = juce::Time::getHighResolutionTicks();
                 processor.processBlock(audio, midi);
                 if (blockObserver)
@@ -551,6 +581,7 @@ struct Client
     }
 
     juce::String name;
+    const int blockSize;
     NinjamVst3AudioProcessor processor;
     bool firstTick = true;
     int audioChannels = 2;
@@ -559,6 +590,10 @@ struct Client
     bool captureLiveProbe = false;
     bool referenceTone = false;
     bool sharedChannelTone = false;
+    bool realtimePriority = false; // like a DAW's audio thread, so a long wait means a lock and not the scheduler
+    bool musicSource = false;
+    long long musicSample = 0;
+    double clockRate = 1.0; // this client's soundcard speed; not 1 means it drifts against the others
     // Set before startAudio(); called on the audio thread with the block's cost in microseconds.
     std::function<void(double, const juce::AudioBuffer<float>&)> blockObserver;
 };
@@ -841,6 +876,148 @@ int measureMultiOutCpu(int serverPort, int outputPairs, int remoteChannels, bool
                   << " p99=" << at(0.99) << " p99.9=" << at(0.999) << " max=" << at(1.0)
                   << " | peak 1/2=" << entry.peaks[0] << " 3/4=" << entry.peaks[1] << " 5/6=" << entry.peaks[2] << std::endl;
     }
+    return 0;
+}
+
+struct ProcessUsage { double privateMb = 0.0; int handles = 0, gdi = 0, user = 0; };
+
+ProcessUsage readProcessUsage()
+{
+    ProcessUsage usage;
+   #if JUCE_WINDOWS
+    PROCESS_MEMORY_COUNTERS_EX counters {};
+    counters.cb = sizeof(counters);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&counters, sizeof(counters)))
+        usage.privateMb = (double)counters.PrivateUsage / (1024.0 * 1024.0);
+    DWORD handles = 0;
+    if (GetProcessHandleCount(GetCurrentProcess(), &handles))
+        usage.handles = (int)handles;
+    usage.gdi = (int)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    usage.user = (int)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+   #endif
+    return usage;
+}
+
+// CPU time of the calling thread in microseconds, so time lost to other programs is not counted.
+double threadCpuMicros()
+{
+   #if JUCE_WINDOWS
+    static const double cyclesPerMicro = []
+    {
+        const auto ticks = juce::Time::getHighResolutionTicks();
+        const auto cycles = __rdtsc();
+        juce::Thread::sleep(200);
+        return (double)(__rdtsc() - cycles)
+            / (juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - ticks) * 1.0e6);
+    }();
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return (double)cycles / cyclesPerMicro;
+   #else
+    timespec t {};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (double)t.tv_sec * 1.0e6 + (double)t.tv_nsec * 1.0e-3;
+   #endif
+}
+
+// Real soundcards run at slightly different speeds, so over a long session each remote
+// user's intervals slide against ours. This runs the senders fast or slow enough to pass
+// through every alignment in minutes, and reports audio cost and process growth.
+int measureClockDrift(int serverPort, int minutes, double driftPercent, int remoteChannels,
+                      bool withEditor, int listenerBlock, int senderCount, int reportSeconds)
+{
+    const juce::String host = "127.0.0.1:" + juce::String(serverPort);
+    const char* senderNames[] = { "alpha", "charlie", "delta", "echo", "foxtrot", "golf" };
+    std::vector<std::unique_ptr<Client>> senders;
+    auto bravoOwner = std::make_unique<Client>("bravo", 16, listenerBlock);
+    auto& bravo = *bravoOwner;
+    std::vector<Client*> everyone { &bravo };
+    for (int index = 0; index < juce::jlimit(1, 6, senderCount); ++index)
+    {
+        senders.push_back(std::make_unique<Client>(senderNames[index]));
+        auto& sender = *senders.back();
+        everyone.push_back(&sender);
+        sender.clockRate = 1.0 + (index % 2 == 0 ? 1.0 : -1.0) * driftPercent * 0.01 * (1.0 + index * 0.1);
+        sender.musicSource = true;
+        sender.processor.setMetronomeMuted(true);
+        sender.processor.setLocalChannelInput(0, 0);
+        sender.processor.setLocalChannelGain(0, 1.0f);
+        sender.processor.setTransmitLocal(true);
+        if (index == 1)
+        {
+            sender.processor.setNumLocalChannels(remoteChannels);
+            for (int channel = 1; channel < remoteChannels; ++channel)
+                sender.processor.setLocalChannelInput(channel, 0);
+        }
+    }
+    bravo.realtimePriority = true;
+    bravo.processor.setTransmitLocal(false);
+    bravo.processor.setSpreadOutputsEnabled(true);
+    bravo.processor.setMetronomeMuted(true);
+
+    struct Window { double maxWait = 0.0, maxCpu = 0.0, sumCpu = 0.0; int blocks = 0, over1ms = 0, over3ms = 0; std::array<float, 3> peaks {}; };
+    juce::SpinLock windowLock;
+    Window window;
+    double lastCpu = 0.0;
+    threadCpuMicros(); // calibrate off the audio thread
+    bravo.blockObserver = [&](double wallMicros, const juce::AudioBuffer<float>& audio)
+    {
+        const double cpuNow = threadCpuMicros();
+        const double cost = lastCpu > 0.0 ? cpuNow - lastCpu : 0.0; // whole loop turn: block plus a little bookkeeping
+        const juce::SpinLock::ScopedLockType lock(windowLock);
+        ++window.blocks;
+        window.sumCpu += cost;
+        window.maxCpu = juce::jmax(window.maxCpu, cost);
+        window.maxWait = juce::jmax(window.maxWait, wallMicros - cost);
+        window.over1ms += cost > 1000.0 ? 1 : 0;
+        window.over3ms += cost > 3000.0 ? 1 : 0;
+        for (int pair = 0; pair < 3 && pair * 2 < audio.getNumChannels(); ++pair)
+            window.peaks[(size_t)pair] = juce::jmax(window.peaks[(size_t)pair], audio.getMagnitude(pair * 2, 0, audio.getNumSamples()));
+        lastCpu = threadCpuMicros();
+    };
+
+    for (auto* client : everyone)
+        client->processor.connectToServer(host, client->name, "testpass");
+    if (!waitForConnected(everyone, 10000))
+        return fail("clock drift clients did not connect");
+    for (auto* client : everyone)
+        client->startAudio();
+
+    std::unique_ptr<juce::AudioProcessorEditor> editor;
+    if (withEditor)
+    {
+        editor.reset(bravo.processor.createEditorIfNeeded());
+        if (editor == nullptr)
+            return fail("could not open the plugin window");
+        editor->addToDesktop(juce::ComponentPeer::windowHasTitleBar);
+        editor->setVisible(true);
+        bravo.processor.setSpreadOutputsEnabled(true); // the window just loaded its saved setting
+    }
+    pump(everyone, 15000);
+    { const juce::SpinLock::ScopedLockType lock(windowLock); window = {}; }
+
+    double worst = 0.0;
+    int totalOver1 = 0, totalOver3 = 0;
+    for (int step = 1; step <= minutes * 60 / reportSeconds; ++step)
+    {
+        pump(everyone, reportSeconds * 1000);
+        Window done;
+        { const juce::SpinLock::ScopedLockType lock(windowLock); done = window; window = {}; }
+        worst = juce::jmax(worst, done.maxCpu);
+        totalOver1 += done.over1ms;
+        totalOver3 += done.over3ms;
+        const auto usage = readProcessUsage();
+        std::cout << "t=" << step * reportSeconds << "s blocks=" << done.blocks
+                  << " cpuAvg=" << (int)(done.sumCpu / juce::jmax(1, done.blocks)) << " cpuMax=" << (int)done.maxCpu
+                  << " maxWait=" << (int)done.maxWait << " us over1ms=" << done.over1ms << " over3ms=" << done.over3ms
+                  << " peak3/4=" << done.peaks[1] << " peak5/6=" << done.peaks[2]
+                  << " privateMB=" << juce::String(usage.privateMb, 1) << " handles=" << usage.handles
+                  << " gdi=" << usage.gdi << " user=" << usage.user << std::endl;
+    }
+    std::cout << "TOTAL cpuMax=" << (int)worst << " us over1ms=" << totalOver1 << " over3ms=" << totalOver3 << std::endl;
+    editor.reset();
+    for (auto* client : everyone)
+        client->stopAudio();
     return 0;
 }
 
@@ -1189,6 +1366,7 @@ int main(int argc, char* argv[])
 
     const juce::File configFile = tempRoot.getChildFile("soak.cfg");
     const bool liveVdo = argc >= 3 && juce::String::fromUTF8(argv[2]) == "--live-vdo";
+    const bool clockDrift = argc >= 3 && juce::String::fromUTF8(argv[2]) == "--clock-drift";
     bool liveHotspot = false;
     int liveBpm = 120;
     int liveDurationSeconds = 900;
@@ -1212,7 +1390,11 @@ int main(int argc, char* argv[])
         "User alpha testpass *\n"
         "User bravo testpass *\n"
         "User charlie testpass *\n"
-        + (liveVdo ? "DefaultBPM " + juce::String(liveBpm) + "\nDefaultBPI 16\n" : juce::String("DefaultBPM 200\nDefaultBPI 2\n"));
+        "User delta testpass *\n"
+        "User echo testpass *\n"
+        "User foxtrot testpass *\n"
+        "User golf testpass *\n"
+        + (liveVdo || clockDrift ? "DefaultBPM " + juce::String(liveBpm) + "\nDefaultBPI 16\n" : juce::String("DefaultBPM 200\nDefaultBPI 2\n"));
     if (!configFile.replaceWithText(config))
         return fail("could not write local NINJAM server config");
 
@@ -1253,6 +1435,31 @@ int main(int argc, char* argv[])
         server.kill();
         tempRoot.deleteRecursively();
         return cpuResult;
+    }
+
+    if (clockDrift)
+    {
+        int minutes = 10, remoteChannels = 4;
+        double driftPercent = 1.0;
+        bool withEditor = false;
+        int listenerBlock = 128, senderCount = 2, reportSeconds = 10;
+        for (int arg = 3; arg < argc; ++arg)
+        {
+            const auto option = juce::String::fromUTF8(argv[arg]);
+            const auto value = option.fromFirstOccurrenceOf("=", false, false);
+            if (option.startsWith("--minutes=")) minutes = juce::jlimit(1, 600, value.getIntValue());
+            else if (option.startsWith("--drift-percent=")) driftPercent = juce::jlimit(0.0, 10.0, value.getDoubleValue());
+            else if (option.startsWith("--remote-channels=")) remoteChannels = juce::jlimit(1, 8, value.getIntValue());
+            else if (option.startsWith("--block=")) listenerBlock = juce::jlimit(32, 2048, value.getIntValue());
+            else if (option.startsWith("--senders=")) senderCount = juce::jlimit(1, 6, value.getIntValue());
+            else if (option.startsWith("--report-seconds=")) reportSeconds = juce::jlimit(5, 60, value.getIntValue());
+            else if (option == "--editor") withEditor = true;
+        }
+        const int driftResult = measureClockDrift(serverPort, minutes, driftPercent, remoteChannels, withEditor,
+                                                  listenerBlock, senderCount, reportSeconds);
+        server.kill();
+        tempRoot.deleteRecursively();
+        return driftResult;
     }
 
     if (argc >= 5 && juce::String::fromUTF8(argv[2]) == "--reference-public")
