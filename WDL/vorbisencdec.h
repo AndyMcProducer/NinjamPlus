@@ -67,6 +67,10 @@ public:
   virtual float *Get()=0;
   virtual void Skip(int amt)=0;
   virtual int GenerateLappingSamples()=0;
+#ifndef WDL_VORBIS_INTERFACE_ONLY
+  // decodes a little more already-written data; false when there is none left
+  virtual bool DecodePending() { return false; }
+#endif
 };
 
 class VorbisEncoderInterface
@@ -129,61 +133,70 @@ class VorbisDecoder : public VorbisDecoderInterface
     void DecodeWrote(int srclen)
     {
       ogg_sync_wrote(&oy,srclen);
-  
-		  while(ogg_sync_pageout(&oy,&og)>0)
-		  {
-			  int serial=ogg_page_serialno(&og);
-			  if (!packets) ogg_stream_init(&os,serial);
-			  else if (serial!=os.serialno)
-			  {
-				  vorbis_block_clear(&vb);
-				  vorbis_dsp_clear(&vd);
-				  vorbis_comment_clear(&vc);
-				  vorbis_info_clear(&vi);
+      DecodePending();
+    }
 
-				  ogg_stream_clear(&os);
-				  ogg_stream_init(&os,serial);
-				  packets=0;
-			  }
-			  if (!packets)
-			  {
-				  vorbis_info_init(&vi);
-				  vorbis_comment_init(&vc);
-			  }
-			  ogg_stream_pagein(&os,&og);
-			  while(ogg_stream_packetout(&os,&op)>0)
-			  {
-				  if (packets<3)
-				  {
-					  if(vorbis_synthesis_headerin(&vi,&vc,&op)<0) return;
-				  }
-				  else
-				  {
-					  float ** pcm;
-					  int samples;
-					  if(vorbis_synthesis(&vb,&op)==0) vorbis_synthesis_blockin(&vd,&vb);
-					  while((samples=vorbis_synthesis_pcmout(&vd,&pcm))>0)
-					  {
-						  int n,c;
-
-
+    // Decodes until one packet has produced audio. A page can hold a second or
+    // more of audio, so decoding it whole would land in a single audio block.
+    // Returns false once everything buffered so far has been decoded.
+    bool DecodePending()
+    {
+      for (;;)
+      {
+        while (ogg_stream_packetout(&os,&op)>0)
+        {
+          bool gotAudio=false;
+          if (packets<3)
+          {
+            if (vorbis_synthesis_headerin(&vi,&vc,&op)<0) return false;
+          }
+          else
+          {
+            float ** pcm;
+            int samples;
+            if (vorbis_synthesis(&vb,&op)==0) vorbis_synthesis_blockin(&vd,&vb);
+            while ((samples=vorbis_synthesis_pcmout(&vd,&pcm))>0)
+            {
               float *bufmem = m_buf.Add(NULL,samples*vi.channels);
+              if (bufmem) for (int n=0;n<samples;n++)
+              {
+                for (int c=0;c<vi.channels;c++) *bufmem++=pcm[c][n];
+              }
+              vorbis_synthesis_read(&vd,samples);
+              gotAudio=true;
+            }
+          }
+          packets++;
+          if (packets==3)
+          {
+            vorbis_synthesis_init(&vd,&vi);
+            vorbis_block_init(&vd,&vb);
+          }
+          if (gotAudio) return true;
+        }
 
-						  if (bufmem) for(n=0;n<samples;n++)
-						  {
-							  for(c=0;c<vi.channels;c++) *bufmem++=pcm[c][n];
-						  }
-						  vorbis_synthesis_read(&vd,samples);
-					  }
-				  }
-				  packets++;
-				  if (packets==3)
-				  {
-					  vorbis_synthesis_init(&vd,&vi);
-					  vorbis_block_init(&vd,&vb);
-				  }
-			  }
-		  }
+        if (ogg_sync_pageout(&oy,&og)<=0) return false;
+
+        int serial=ogg_page_serialno(&og);
+        if (!packets) ogg_stream_init(&os,serial);
+        else if (serial!=os.serialno)
+        {
+          vorbis_block_clear(&vb);
+          vorbis_dsp_clear(&vd);
+          vorbis_comment_clear(&vc);
+          vorbis_info_clear(&vi);
+
+          ogg_stream_clear(&os);
+          ogg_stream_init(&os,serial);
+          packets=0;
+        }
+        if (!packets)
+        {
+          vorbis_info_init(&vi);
+          vorbis_comment_init(&vc);
+        }
+        ogg_stream_pagein(&os,&og);
+      }
     }
     int Available() { return m_buf.Available(); }
     float *Get() { return m_buf.Get(); }

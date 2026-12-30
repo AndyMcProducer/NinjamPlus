@@ -426,11 +426,15 @@ public:
     return srcBuf.Get();
   }
 
-  void DecodeWrote(int)
+  void DecodeWrote(int len)
   {
-    if (srcLen <= 0) return;
+    // len is what was actually read, which is less than requested at the end
+    // of the data. The rest of srcBuf is left over from earlier reads.
+    if (len > srcLen) len = srcLen;
+    srcLen = 0;
+    if (len <= 0) return;
 
-    packetQueue.Add(srcBuf.Get(), srcLen);
+    packetQueue.Add(srcBuf.Get(), len);
 
     while (packetQueue.Available() >= 2)
     {
@@ -874,6 +878,10 @@ class DecodeState
     bool runDecode(int sz=1024) // return true if eof
     {
       if (!decode_fp && !decode_buf) return true;
+
+#ifndef WDL_VORBIS_INTERFACE_ONLY
+      if (decode_codec->DecodePending()) return false;
+#endif
 
       int l;
       void *srcbuf = decode_codec->DecodeGetSrcBuffer(sz);
